@@ -2234,6 +2234,28 @@ function Cmd-Timeline {
     foreach ($event in $slice) { Write-Host ("  " + (Format-TimelineEvent $event)) }
 }
 
+function Cmd-Capture {
+    $helper = Join-Path $script:ScriptDir "limit-capture.ps1"
+    if (-not (Test-Path -LiteralPath $helper)) {
+        Write-Bad ("missing helper: " + $helper)
+        $script:CommandExit = 1
+        return
+    }
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $helper)
+    if ($Rest) {
+        foreach ($item in $Rest) { $argList += [string]$item }
+    }
+    $code = 0
+    try {
+        & powershell.exe @argList
+        if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE }
+    } catch {
+        Write-Bad ("capture helper failed: " + $_.Exception.Message)
+        $code = 1
+    }
+    $script:CommandExit = $code
+}
+
 function Cmd-Watch {
     $follow = $Rest -contains "-Follow" -or $Rest -contains "--follow" -or $Rest -contains "-f"
     $auto = $Rest -contains "-Auto" -or $Rest -contains "--auto"
@@ -4052,6 +4074,9 @@ function Cmd-Help {
     Write-Info "timeline [-Tail N]   forensic timeline: limit, VPN, script and service events"
     Write-Info "timeline -Path       show the JSONL timeline file paths"
     Write-Info "timeline -Clear      delete the timeline logs"
+    Write-Info "capture              one-shot Wireshark ring capture for the next limit event"
+    Write-Info "capture status       dumpcap/Npcap readiness, armed agent, saved captures"
+    Write-Info "capture stop|list    disarm and stop the agent, or list saved incident captures"
     Write-Info "hunt                 rotate until the probe says the route is open"
     Write-Info "hunt -Country XX -Prefix a.b.c.   steer the search"
     Write-Info "hunt -NoProbe        rotate without spending a probe message"
@@ -4093,6 +4118,7 @@ function Cmd-Help {
 
 $timelineCommand = ([string]$Command).ToLowerInvariant()
 $timelineLogStart = $timelineCommand -ne "timeline"
+$script:CommandExit = 0
 $cliStarted = Get-Date
 if ($timelineLogStart) {
     $cliArgs = @()
@@ -4120,6 +4146,7 @@ try {
         "usage" { Cmd-Usage }
         "watch" { Cmd-Watch }
         "timeline" { Cmd-Timeline }
+        "capture" { Cmd-Capture }
         "hunt" { Cmd-Hunt }
         "token" { Cmd-Token }
         "status" { Cmd-Status }
@@ -4148,3 +4175,4 @@ try {
         })
     }
 }
+if ($script:CommandExit -and $script:CommandExit -ne 0) { exit $script:CommandExit }

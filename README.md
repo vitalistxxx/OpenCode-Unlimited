@@ -160,6 +160,34 @@ opencode-unlimited timeline -Clear          # remove the timeline logs
 
 The timeline stays on this machine and costs zero messages. Set `OPENCODE_UNLIMITED_TIMELINE=0` in the environment if you want to disable writing it for a command.
 
+### Automatic Wireshark capture (one-shot)
+
+The timeline records what happened; an optional one-shot packet capture adds the connection-level view around the next incident. Arm it once:
+
+```powershell
+opencode-unlimited capture            # arm and return; waits in the background for one limit
+opencode-unlimited capture status     # Npcap/dumpcap readiness, agent, watcher, saved captures
+opencode-unlimited capture list       # saved incident folders and sizes
+opencode-unlimited capture stop       # disarm and discard the pre-roll ring
+```
+
+`capture` starts a hidden agent that runs Wireshark's `dumpcap` in ring mode on the Arman VPN TUN interface (or the default-route adapter when Arman is not present), filtered to `opencode.ai` and `models.opencode.ai` on TCP 443. The ring keeps a rolling pre-roll (by default 20 files, 30 s or 1 MB each) with a 512-byte snapshot length. When the watcher logs `limit.detected` to the timeline, the agent keeps recording for `-PostSec` seconds (default 90, so the Arman switch, service refresh and your resend fall inside the window), stops `dumpcap`, merges the ring files with `mergecap` when available, writes the incident metadata, and exits. One arm captures one incident; run `capture` again after an incident or reboot.
+
+```powershell
+opencode-unlimited capture -PostSec 120
+opencode-unlimited capture -Interface "Arman VPN"
+opencode-unlimited capture -Filter "tcp port 443 and host opencode.ai"
+```
+
+Output goes to `~/.config/opencode/limit-captures/incident-<UTC time>/`: `packets.pcapng` (or a `parts\` folder when merging is unavailable or fails) and `incident.json` with the trigger event, interface, filter, size and dumpcap exit state. The same `capture.armed`, `capture.trigger`, `capture.saved`, `capture.stop`, and `capture.arm_failed` events appear in the timeline.
+
+Requirements and limits:
+
+- Needs Wireshark's `dumpcap.exe` and Npcap. Wireshark 4.x installers include `npcap-*.exe` in the Wireshark folder; run it once as administrator and leave `Restrict Npcap driver's access to Administrators only` unchecked so this non-admin agent can capture. Older WinPcap is rejected by current `dumpcap`.
+- The watcher must be running (`vpn on`) because the trigger is its `limit.detected` timeline event.
+- Traffic stays TLS-encrypted: the capture shows connection reuse, handshakes, resets, retransmissions and timing, not HTTP bodies. Only the OpenCode hosts are captured, headers are truncated (512 bytes) and files stay local; delete an incident folder when you are done with it.
+- `capture status` reports a missing Npcap before you rely on it; arming fails with the installer path and hint instead of leaving a dead agent behind.
+
 ### Arman VPN rotation
 
 If the Arman VPN client is running, the CLI talks to its local API on `127.0.0.1:10820` using the bearer token in its `user-data\local-api.token` file. It reads Arman's own ping measurements, ranks the countries, and switches with the same API the dashboard uses:
@@ -240,6 +268,7 @@ OpenCode reloads its config on save, so after `plugin install` the marker usuall
 | `opencode-unlimited watch -follow` | Keep tailing the log |
 | `opencode-unlimited watch -follow -auto` | Tail, then rotate Arman (or the proxy pool) when a limit lands |
 | `opencode-unlimited timeline [-Tail N]` | Show the local JSONL forensic timeline (`-Path`, `-Clear`) |
+| `opencode-unlimited capture` | Arm a one-shot Wireshark ring capture for the next limit (`status`, `stop`, `list`) |
 | `opencode-unlimited hunt` | Rotate until the probe says the route is open |
 | `opencode-unlimited hunt -Country DE -Prefix 2a00:` | Steer the search |
 | `opencode-unlimited token` | Show the local `auth.json` snapshot state |
