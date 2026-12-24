@@ -44,7 +44,7 @@ Open a new terminal afterwards so `opencode-unlimited` is on PATH.
 - No admin rights.
 - No registry writes.
 - No proxy set behind your back.
-- The plugin is only installed by `opencode-unlimited on`, and `off` takes it back out.
+- The plugin is only installed by `opencode-unlimited on` or `opencode-unlimited vpn on`, and `plugin off` takes it out.
 
 Needs Node.js 22.5 or newer, only because the session tools use Node's built-in SQLite reader.
 
@@ -63,8 +63,8 @@ It runs one pass and leaves the machine in a working state:
 3. Picks a free model so you are not paying for the retry.
 4. Loads a proxy list if the pool is empty.
 5. Hunts for an exit whose address block is not spent, screening every candidate before it touches OpenCode.
-6. Clears the stored "free limit" rows in **every** session, not just the current folder, then re-ids the sessions in this folder without touching messages.
-7. Installs the shield plugin, starts the background watcher, and registers it to start at logon.
+6. Checks for stored "free limit" rows in **every** session (newer OpenCode v2 builds usually only log the refusal and store no such row), then re-ids the sessions in this folder without touching messages.
+7. Installs the shield plugin, starts the background watcher, and registers a Startup-folder launcher (no admin rights required).
 
 Then it prints the address you are leaving from and stops. From that point the watcher reads the log and rotates on its own when a limit line lands.
 
@@ -76,7 +76,7 @@ opencode-unlimited on -KeepRoute   # leave the network path alone
 opencode-unlimited off             # stop watcher, remove autostart, direct egress
 ```
 
-`off` stops the watcher, removes the logon task, unlists the plugin and puts the service back on a direct connection. It does not touch sessions, messages, or the identity file.
+`off` stops the watcher, removes the Startup-folder launcher and puts the service back on a direct connection. It leaves the passive shield plugin alone (use `plugin off` to unlist it) and does not touch sessions, messages, or the identity file.
 
 ---
 
@@ -85,7 +85,9 @@ opencode-unlimited off             # stop watcher, remove autostart, direct egre
 What runs by itself:
 
 - The watcher tails `opencode.log` and only reacts to a real `level=ERROR` limit line, so it spends zero messages while idle.
-- On a hit it walks the pool, screens each candidate, and restarts the service once at the end.
+- When Arman VPN's TUN is active, a hit moves Arman to the next location in ping order (20 moves per 30 minutes), waits for the new exit, restarts the OpenCode background service, and verifies a fresh service process. It then ignores further limit lines from the old server run, so one refusal cannot cause a rotation storm.
+- Without Arman, it walks the proxy pool, screens each candidate, and restarts the service once at the end (5 moves per 30 minutes).
+- Stored `provider.free-limit` rows are removed only if this OpenCode version actually wrote them; newer v2 builds usually log the refusal instead, so the database step reports that nothing was found.
 - Each proxy keeps a health record: failures, last latency, and a quarantine. Two failures in a row park a proxy for 5 minutes, doubling up to 6 hours.
 - A route slower than 3500 ms is treated as bad even when it answers.
 - Ranking is fast-healthy first, then untested, then slow, then parked.
@@ -134,25 +136,90 @@ opencode-unlimited watch -follow    # keep tailing it
 opencode-unlimited watch -follow -auto   # tail, and rotate the moment it lands
 ```
 
-`watch` reads OpenCode's own log, so it costs zero messages. It only treats a line as a real limit when the line starts with `level=ERROR` — the log also records command text, and a naive text match would fire on any command that mentions the phrase. `-auto` verifies the new route with one probe message, deletes the probe session afterwards, and stops once the route is open. Rotation is capped at five moves per thirty minutes.
+`watch` reads OpenCode's own log, so it costs zero messages. It only treats a line as a real limit when the line starts with `level=ERROR` — the log also records command text, and a naive text match would fire on any command that mentions the phrase. With Arman VPN TUN active, `-auto` rotates Arman to the next ping-ordered location, verifies the new exit, restarts the OpenCode service, and ignores any remaining lines from the old server run; otherwise it verifies the pool route and restarts the service. Arman moves are capped at twenty per thirty minutes, pool hunts at five per thirty minutes.
 
-Running `opencode-unlimited on` starts exactly this watcher in the background and adds the logon task, so you do not have to keep a terminal open.
+Running `opencode-unlimited on` or `opencode-unlimited vpn on` starts exactly this watcher in the background and installs a Startup-folder launcher (`OpenCodeUnlimitedWatch.vbs`), so you do not have to keep a terminal open and no Task Scheduler rights are needed. For the Arman workflow, `opencode-unlimited vpn on` sets up the passive shield plus the watcher without touching your proxy settings.
+
+### Forensic timeline
+
+Every CLI run appends structured events to `~/.config/opencode/unlimited-timeline.jsonl` (rotated once to `.prev` at 4 MB). The running watcher also samples OpenCode and Arman state every two seconds and records transitions, so a refusal can be reconstructed without guessing what happened:
+
+- limit lines read from `opencode.log` (including old-run lines that were ignored) and rate-limit lines
+- watcher decisions: gate hold, dispatch, Arman switch requests/refusals/timeouts, exit and trace checks, and service-refresh results
+- Arman VPN state changes: phase, TUN/system proxy, selected location, and exit IPv4/IPv6
+- OpenCode desktop, CLI server, and service processes appearing or disappearing, plus service PID/version/URL changes
+- PowerShell script invocations (`cli.start` / `cli.end`), working directory, arguments, and duration
+- OpenCode service restart attempts and verified old/new PIDs
+
+```powershell
+opencode-unlimited timeline                 # last 40 events, newest at the bottom
+opencode-unlimited timeline -Tail 120       # more history
+opencode-unlimited timeline -Path           # JSONL file locations
+opencode-unlimited timeline -Clear          # remove the timeline logs
+```
+
+The timeline stays on this machine and costs zero messages. Set `OPENCODE_UNLIMITED_TIMELINE=0` in the environment if you want to disable writing it for a command.
+
+### Arman VPN rotation
+
+If the Arman VPN client is running, the CLI talks to its local API on `127.0.0.1:10820` using the bearer token in its `user-data\local-api.token` file. It reads Arman's own ping measurements, ranks the countries, and switches with the same API the dashboard uses:
+
+```powershell
+opencode-unlimited vpn status          # Arman state, exit ip, ping order, next pick
+opencode-unlimited vpn list            # all locations sorted by ping
+opencode-unlimited vpn list -Ping      # re-measure pings first (about 5 seconds)
+opencode-unlimited vpn next            # switch to the next ping-ordered location now
+opencode-unlimited vpn next -Ping      # re-measure, then switch
+opencode-unlimited vpn on              # Arman TUN + shield + watcher auto-rotation
+```
+
+`vpn next` skips the current country, tries the next fastest on failure, waits for Arman to report `running` with TUN on and a changed exit address, then restarts the OpenCode background service and verifies that a new service process is answering. It never changes your proxy configuration, identity file, or sessions and never turns the VPN off. Use `-NoRefresh` only for diagnostics when you deliberately want to skip the service restart. Run `opencode-unlimited off` to stop the watcher; Arman and the passive plugin stay as they are. With the watcher running (`vpn on`), every real free-limit log line from the current server run triggers the same ping-ordered Arman switch and service refresh automatically.
+
+Enable TUN mode in Arman once (system proxy mode `tun`) before using these commands. If the Arman API is not answering, open the client and rerun `vpn status`.
 
 ### The shield plugin
 
-`on` installs one small plugin and lists it in `~/.config/opencode/opencode.jsonc`. It hooks the two places OpenCode builds an outgoing request and stamps the virtual project id and a stable session affinity on it.
+`on` and `vpn on` install one small plugin into `~/.config/opencode/plugins/unlimited-shield/index.js` and list `./plugins/unlimited-shield` in the global OpenCode config (`~/.config/opencode/opencode.json` or `.jsonc`). It hooks `model.request` and `http.request` to count traffic and keep a liveness marker.
+
+Since 2.0.2 the plugin is **passive by default**: it does not rewrite OpenCode's native `x-opencode-project` or session headers. Those headers already carry valid native values, so the default mode only counts traffic and records liveness. If you explicitly want the old header stamping for an experiment, set `OPENCODE_UNLIMITED_SHIELD_STAMP=1` in the OpenCode service environment. In that opt-in mode it stamps:
+
+- `x-opencode-project` - the virtual project id.
+- `x-opencode-session-id`, `x-opencode-session`, `x-session-affinity`, `x-session-id` - a stable per-session id: `ses_` + `sha256(sessionID + "\0" + affinity.salt)`.
+
+Where the values come from:
+
+- **Project id**: `OPENCODE_UNLIMITED_PROJECT_ID` if set, otherwise `projectId` in `~/.config/opencode/unlimited-identity.json`, else derived as `sha1("opencode-unlimited:project:" + deviceId)`. Legacy `identity.json`, `~/.opencode/identity.json` and the local shim file are fallbacks. The plugin re-reads the identity file at most once per second, so `identity rotate` takes effect without a restart.
+- **Affinity salt**: read from `affinity.salt` in `~/.config/opencode/unlimited.json`. If it is missing, the plugin generates 32 random hex characters once and writes it back, keeping every other key in that file. Set `affinity.enabled` to `false` to turn the four session headers off, or pin a session through `affinity.overrides` (`{"ses_yourSession": "ses_..."}`).
+
+Every hook call is counted in `~/.config/opencode/unlimited-shield.state.json`:
+
+```json
+{
+  "plugin": "unlimited-shield",
+  "version": "2.0.2",
+  "loaded": true,
+  "stamp": "off",
+  "projectId": "0551689c814a1392d55d10c199fe886af735ca35",
+  "identity": { "source": "identity.projectId", "generation": 12 },
+  "affinity": { "enabled": true, "salt": "set", "saltSource": "state", "overrides": 0 },
+  "stats": { "modelRequests": 3, "httpRequests": 1, "projectStamped": 0, "affinityStamped": 0, "errors": 0 }
+}
+```
+
+On a clean unload the marker keeps those fields and flips `loaded` to `false`. OpenCode's `/api/plugin` only lists built-in and package plugins, so the CLI reads this marker instead of asking that endpoint.
 
 It is not a quota lever — the limit is per address block, as the section below explains. What it does is keep the request identity consistent with the identity file the CLI rotates, so a freshly minted device id is actually the one on the wire.
 
 Check it directly instead of trusting a file on disk:
 
 ```powershell
-opencode-unlimited plugin          # state, path, config entry, live hook list
-opencode-unlimited plugin install  # install and list it again
-opencode-unlimited plugin off      # unlist it and park the file
+opencode-unlimited plugin          # state, path, config entry, live project id, affinity, counters
+opencode-unlimited plugin install  # copy the current plugin, list it, clear any stale .off file
+opencode-unlimited plugin verify   # reload the app and wait for the marker to say loaded
+opencode-unlimited plugin off      # unlist it and park the file as index.js.off
 ```
 
-OpenCode reloads its config on save, so the plugin appears without a restart. `plugin status` asks the running server, and the answer includes the hook names it registered.
+OpenCode reloads its config on save, so after `plugin install` the marker usually flips to `loaded: true` within a second or two, without a restart. The stats block refreshes at most once per second.
 
 ---
 
@@ -162,12 +229,17 @@ OpenCode reloads its config on save, so the plugin appears without a restart. `p
 |---|---|
 | `opencode-unlimited on` | Full auto: identity, model, pool, verified route, sessions, plugin, watcher, autostart |
 | `opencode-unlimited on -KeepId -NoProbe` | Same, but keep the identity and skip the probe message |
-| `opencode-unlimited off` | Stop watcher, remove autostart, unlist plugin, direct egress |
+| `opencode-unlimited off` | Stop watcher, remove autostart, direct egress (shield and Arman untouched) |
+| `opencode-unlimited vpn [status]` | Arman VPN state, exit IP, ping order and next pick |
+| `opencode-unlimited vpn list [-Ping]` | Arman locations fastest first; `-Ping` re-measures with Arman |
+| `opencode-unlimited vpn next [-Ping]` | Switch to the next ping-ordered Arman server and refresh the OpenCode service |
+| `opencode-unlimited vpn on` | Arman TUN + passive shield + watcher, auto-rotate on a limit line |
 | `opencode-unlimited usage` | Meter state for today and the reset clock |
 | `opencode-unlimited usage -check` | Same, plus one real message through the app |
 | `opencode-unlimited watch` | Read the log for a limit line, no message spent |
 | `opencode-unlimited watch -follow` | Keep tailing the log |
-| `opencode-unlimited watch -follow -auto` | Tail, then rotate when a limit lands |
+| `opencode-unlimited watch -follow -auto` | Tail, then rotate Arman (or the proxy pool) when a limit lands |
+| `opencode-unlimited timeline [-Tail N]` | Show the local JSONL forensic timeline (`-Path`, `-Clear`) |
 | `opencode-unlimited hunt` | Rotate until the probe says the route is open |
 | `opencode-unlimited hunt -Country DE -Prefix 2a00:` | Steer the search |
 | `opencode-unlimited token` | Show the local `auth.json` snapshot state |
@@ -296,7 +368,7 @@ SOCKS5 proxies go through a small local bridge, because the OpenCode service spe
 `reset` does six things:
 
 1. **Device id** — a virtual id stored in `~/.config/opencode/unlimited-identity.json` and `%LOCALAPPDATA%\opencode-unlimited\shim\machine-guid.txt`. It **never** writes `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid`. `identity restore` deletes the shim and your real machine guid is still exactly where it was.
-2. **Stored limit errors** — removes the `provider.free-limit` rows a failed prompt left in your history, and flips the session outcome back to succeeded. No rows deleted.
+2. **Stored limit errors** — removes `provider.free-limit` rows when the installed OpenCode version wrote them and flips the session outcome back to succeeded. Newer v2 builds usually log the refusal without storing a row, in which case `clear` reports that nothing was found. No messages or sessions are deleted.
 3. **Session ids** — one transaction per session, every message and part row re-pointed, the event counter moved along with the id so the app keeps numbering above the messages it kept, row counts compared before and after, rollback on mismatch.
 4. **Egress route** — next proxy in the pool, if you have one. With `-Hunt`, it keeps rotating until a probe answers, instead of taking the next entry on trust.
 5. **Egress block** — measures the address you are leaving from, records it with its country in a local ledger, and compares the `/32` or `/64` block, not the literal string. Two addresses in one IPv6 `/64` are the same bucket and are now reported as such.
@@ -321,7 +393,10 @@ Your VPN, hotspot, or router handed you an address inside the same block — for
 It starts at the end of the log on the first run, so it only sees what happens next. Pass `-all` to rescan the recent backlog, and make sure OpenCode has written a log at least once.
 
 **`watch -auto` rotated but the prompt still fails.**
-The watcher moved the route and verified it with a probe. If the chat was open the whole time, it kept the old connection; send the prompt again or restart the app.
+The watcher moved the route, restarted the background service, and waits for the new server process. If the prompt that failed was sent just before the restart, resend it in the same session. Lines logged by the old server run are ignored on purpose, so they cannot trigger repeated rotations. With Arman, confirm `opencode-unlimited vpn status` shows the new country, exit, and a running watcher. If the database step reported that no stored rows were found, that is expected on newer OpenCode v2 builds; the refusal is cleared by the fresh exit and service process, not by editing the chat database. If you opted into header stamping (`OPENCODE_UNLIMITED_SHIELD_STAMP=1`), unset it and reload the plugin to return to the passive default.
+
+**`vpn status` says the Arman API is not reachable.**
+Open the Arman VPN client first. The CLI reads its local token from `%LOCALAPPDATA%\Programs\Arman VPN\user-data\local-api.token` and calls `http://127.0.0.1:10820`. Arman must be in TUN mode for the auto-rotator to take over; if Arman mode is selected but the TUN is down, the watcher records `rotation.hold` with reason `tun_down` and leaves the proxy pool alone.
 
 **`sessions` prints nothing for a folder.**
 Run `opencode-unlimited doctor`. It prints the database path and the detected session table. Folder matching ignores case and slash direction.

@@ -26,11 +26,18 @@ $script:PluginMarker = Join-Path $script:ConfigDir "unlimited-shield.state.json"
 $script:PidFile = Join-Path $script:ConfigDir "unlimited-bridge.pid"
 $script:WatchPidFile = Join-Path $script:ConfigDir "unlimited-watch.pid"
 $script:WatchLogFile = Join-Path $script:ConfigDir "unlimited-watch.log"
+$script:TimelineFile = Join-Path $script:ConfigDir "unlimited-timeline.jsonl"
+$script:TimelinePrevFile = $script:TimelineFile + ".prev"
+$script:TimelineMaxBytes = 4 * 1024 * 1024
 $script:AutoTaskName = "OpenCodeUnlimitedWatch"
+$script:StartupDir = [Environment]::GetFolderPath("Startup")
+if (-not $script:StartupDir) { $script:StartupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup" }
+$script:AutoStartFile = Join-Path $script:StartupDir "OpenCodeUnlimitedWatch.vbs"
 $script:LogFile = Join-Path $script:ConfigDir "unlimited-bridge.log"
 $script:IpCacheFile = Join-Path $script:ConfigDir "unlimited-ip.json"
 $script:PoolCacheFile = Join-Path $script:ConfigDir "unlimited-pool.json"
 $script:RotateGateFile = Join-Path $script:ConfigDir "unlimited-rotate.json"
+$script:VpnStateFile = Join-Path $script:ConfigDir "unlimited-vpn.json"
 $script:AuthDir = Join-Path $script:DataDir "auth.json"
 if ($env:LOCALAPPDATA) { $script:LocalRoot = Join-Path $env:LOCALAPPDATA "opencode-unlimited" }
 else { $script:LocalRoot = Join-Path $script:UserHome "AppData\Local\opencode-unlimited" }
@@ -47,7 +54,7 @@ $script:DefaultProxySources = @(
     "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
     "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt"
 )
-$script:ToolVersion = "1.0.2"
+$script:ToolVersion = "1.1.0"
 $script:InfoCache = $null
 
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
@@ -81,6 +88,88 @@ function Read-TextFile([string]$Path) {
     return [System.IO.File]::ReadAllText($Path)
 }
 
+function ConvertTo-TimelineData($Data) {
+    if ($null -eq $Data) { return $null }
+    if ($Data -is [string]) { return $Data }
+    if ($Data -is [System.Collections.IDictionary]) {
+        $copy = [ordered]@{}
+        foreach ($key in $Data.Keys) { $copy[[string]$key] = $Data[$key] }
+        return $copy
+    }
+    return $Data
+}
+
+function Write-Timeline([string]$Kind, $Data = $null) {
+    if ($env:OPENCODE_UNLIMITED_TIMELINE -eq "0") { return }
+    try {
+        $entry = [ordered]@{
+            at   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+            kind = $Kind
+            pid  = $PID
+        }
+        $payload = ConvertTo-TimelineData $Data
+        if ($null -ne $payload) { $entry.data = $payload }
+        $line = ($entry | ConvertTo-Json -Depth 8 -Compress) + "`n"
+        $dir = Split-Path -Parent $script:TimelineFile
+        if ($dir -and -not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        $mutex = $null
+        $locked = $false
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            $mutex = New-Object System.Threading.Mutex($false, "Local\OpenCodeUnlimitedTimeline")
+            try { $locked = $mutex.WaitOne(500) }
+            catch [System.Threading.AbandonedMutexException] { $locked = $true }
+            catch { $locked = $false }
+        }
+        try {
+            if ((Test-Path $script:TimelineFile) -and ((Get-Item $script:TimelineFile).Length -ge $script:TimelineMaxBytes)) {
+                Move-Item -LiteralPath $script:TimelineFile -Destination $script:TimelinePrevFile -Force -ErrorAction SilentlyContinue
+            }
+            for ($try = 0; $try -lt 3; $try++) {
+                try {
+                    [System.IO.File]::AppendAllText($script:TimelineFile, $line, $utf8)
+                    break
+                } catch {
+                    if ($try -ge 2) { throw }
+                    Start-Sleep -Milliseconds 40
+                }
+            }
+        } finally {
+            if ($locked) { try { $mutex.ReleaseMutex() } catch { } }
+            if ($mutex) { try { $mutex.Dispose() } catch { } }
+        }
+    } catch { }
+}
+
+function Read-TimelineEvents {
+    $events = New-Object System.Collections.ArrayList
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    foreach ($path in @($script:TimelinePrevFile, $script:TimelineFile)) {
+        if (-not (Test-Path $path)) { continue }
+        try {
+            foreach ($line in [System.IO.File]::ReadAllLines($path, $utf8)) {
+                if (-not $line -or -not $line.Trim()) { continue }
+                try {
+                    $event = $line | ConvertFrom-Json
+                    if ($event) { [void]$events.Add($event) }
+                } catch { }
+            }
+        } catch { }
+    }
+    return $events
+}
+
+function Format-TimelineEvent($Event) {
+    try {
+        $local = ([DateTime]$Event.at).ToLocalTime().ToString("HH:mm:ss.fff")
+        $detail = ""
+        if ($Event.data) { $detail = " " + (($Event.data | ConvertTo-Json -Depth 6 -Compress) -replace "\s+", " ") }
+        return ($local + " [" + [string]$Event.kind + "]" + $detail)
+    } catch {
+        return [string]$Event
+    }
+}
+
 function Get-Json([string]$Path) {
     $raw = Read-TextFile $Path
     if (-not $raw) { return $null }
@@ -98,6 +187,7 @@ function Get-Config {
         proxyListUrl = ""
         bridgePort   = $script:DefaultBridgePort
         ipMode       = "manual"
+        egressProvider = "auto"
         rotateDb     = $false
         autoMode     = $false
         autoStart    = $false
@@ -111,9 +201,12 @@ function Get-Config {
     }
     $saved = Get-Json $script:StateFile
     if ($saved) {
-        foreach ($name in @($cfg.Keys)) {
-            $prop = $saved.PSObject.Properties[$name]
-            if ($null -ne $prop -and $null -ne $prop.Value) { $cfg[$name] = $prop.Value }
+        foreach ($prop in $saved.PSObject.Properties) {
+            if ($cfg.Contains($prop.Name)) {
+                if ($null -ne $prop.Value) { $cfg[$prop.Name] = $prop.Value }
+            } else {
+                $cfg[$prop.Name] = $prop.Value
+            }
         }
     }
     return $cfg
@@ -121,7 +214,7 @@ function Get-Config {
 
 function Save-Config($cfg) {
     $cfg.updatedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    Write-TextFile $script:StateFile ($cfg | ConvertTo-Json -Depth 5)
+    Write-TextFile $script:StateFile ($cfg | ConvertTo-Json -Depth 8)
 }
 
 function Resolve-OpenCode {
@@ -517,7 +610,9 @@ function Invoke-DbTool([string]$Action, [string]$Argument) {
 function Remove-StuckErrors([string]$Directory) {
     $scope = if ($Directory) { ConvertTo-DbPath $Directory } else { "" }
     $out = Invoke-DbTool "clear" $scope
-    if ($out) { Write-Info ($out -join " ") }
+    $summary = (($out | Where-Object { $_ }) -join " ").Trim()
+    if ($summary) { Write-Info ("database: " + $summary) }
+    return $summary
 }
 
 function Install-SlashCommand {
@@ -645,6 +740,7 @@ function Install-Plugin {
     if (-not (Test-Path $script:BundledPlugin)) { Write-Bad "bundled plugin missing: $script:BundledPlugin"; return $false }
     if (-not (Test-Path $script:PluginFolder)) { New-Item -ItemType Directory -Path $script:PluginFolder -Force | Out-Null }
     Copy-Item $script:BundledPlugin $script:PluginFile -Force
+    if (Test-Path ($script:PluginFile + ".off")) { Remove-Item ($script:PluginFile + ".off") -Force -ErrorAction SilentlyContinue }
     if (-not (Register-PluginEntry $true)) { return $false }
     Write-Ok ("plugin installed and listed in opencode config: " + $script:PluginEntry)
     return $true
@@ -652,14 +748,17 @@ function Install-Plugin {
 
 function Get-PluginState {
     $present = Test-Path $script:PluginFile
+    $parked = Test-Path ($script:PluginFile + ".off")
     $listed = Test-PluginRegistered
     if ($present -and $listed) {
         $marker = Get-Json $script:PluginMarker
         if ($marker -and $marker.loaded -eq $true) { return "loaded" }
         return "enabled (waiting for a server load)"
     }
-    if ($present -or $listed) { return "partial" }
-    return "missing"
+    if ($present) { return "installed, not listed in config" }
+    if ($listed) { return "listed in config, file missing" }
+    if ($parked) { return "off (parked as index.js.off)" }
+    return "not installed"
 }
 
 function Set-PluginEnabled([bool]$Enabled) {
@@ -674,6 +773,7 @@ function Set-PluginEnabled([bool]$Enabled) {
                 Copy-Item $script:BundledPlugin $script:PluginFile -Force
             }
         }
+        if (Test-Path $disabled) { Remove-Item $disabled -Force -ErrorAction SilentlyContinue }
         Register-PluginEntry $true | Out-Null
         return
     }
@@ -681,21 +781,40 @@ function Set-PluginEnabled([bool]$Enabled) {
     if (Test-Path $script:PluginFile) { Move-Item $script:PluginFile $disabled -Force }
 }
 
+function Get-InstalledPluginVersion {
+    if (-not (Test-Path $script:PluginFile)) { return "" }
+    try {
+        $text = Get-Content $script:PluginFile -Raw -ErrorAction Stop
+        if ($text -match 'PLUGIN_VERSION\s*=\s*"([^"]+)"') { return [string]$matches[1] }
+    } catch { }
+    return ""
+}
+
 function Test-PluginLive {
+    if (-not (Test-Path $script:PluginFile)) { return $null }
+    if (-not (Test-PluginRegistered)) { return $null }
     $marker = Get-Json $script:PluginMarker
-    if ($marker -and $marker.loaded -eq $true) { return $marker }
-    $info = Get-OpenCodeInfo
-    if (-not $info.exe -or -not $info.running) { return $null }
-    $result = Invoke-Native $info.exe @("api", "get", "/api/plugin")
-    if ($result.Code -ne 0 -or -not $result.Text) { return $null }
-    if ($result.Text -notmatch '"id"\s*:\s*"unlimited-shield"') { return $null }
-    return [pscustomobject]@{
-        plugin  = "unlimited-shield"
-        loaded  = $true
-        version = [string]$info.version
-        hooks   = @("model.request", "http.request")
-        at      = "live"
-    }
+    if ($marker -and $marker.plugin -eq "unlimited-shield" -and $marker.loaded -eq $true) { return $marker }
+    return $null
+}
+
+function Wait-PluginLive([int]$Seconds = 12, $Since = $null) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    $floor = $null
+    if ($Since -is [DateTime]) { $floor = ([DateTime]$Since).ToUniversalTime().AddSeconds(-1) }
+    do {
+        $live = Test-PluginLive
+        if ($live) {
+            if ($null -eq $floor) { return $live }
+            $at = $null
+            if ($live.at) {
+                try { $at = [DateTime]::Parse([string]$live.at).ToUniversalTime() } catch { $at = $null }
+            }
+            if ($at -and $at -ge $floor) { return $live }
+        }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    return $null
 }
 
 
@@ -710,21 +829,120 @@ function Set-ServiceEnv([string]$Name, [string]$Value) {
     } catch { }
 }
 
-function Restart-Service {
+function Get-OpenCodeServiceRuntime {
     $oc = Resolve-OpenCode
+    $raw = ""
+    try { $raw = (& $oc api get /api/info 2>$null | Out-String) } catch { return $null }
+    if (-not $raw) { return $null }
+    $start = $raw.IndexOf("{")
+    if ($start -lt 0) { return $null }
+    try {
+        $data = $raw.Substring($start) | ConvertFrom-Json
+        if (-not $data -or -not $data.pid) { return $null }
+        $urls = @($data.urls | Where-Object { $_ })
+        return [pscustomobject]@{
+            Pid     = [int]$data.pid
+            Version = [string]$data.version
+            Url     = if ($urls.Count -gt 0) { [string]$urls[0] } else { "" }
+            Raw     = $data
+        }
+    } catch {
+        return $null
+    }
+}
+
+function Restart-Service {
+    param([int]$WaitSec = 25)
+    $started = Get-Date
+    $oc = Resolve-OpenCode
+    $before = Get-OpenCodeServiceRuntime
+    if (-not $before) {
+        Start-Sleep -Milliseconds 400
+        $before = Get-OpenCodeServiceRuntime
+    }
+    $beforePid = if ($before) { [int]$before.Pid } else { 0 }
+    Write-Timeline "service.restart.begin" ([ordered]@{
+        previousPid = $beforePid
+        previousVersion = if ($before) { [string]$before.Version } else { "" }
+        previousUrl = if ($before) { [string]$before.Url } else { "" }
+        waitSec = $WaitSec
+    })
     Write-Info "restarting background service"
-    try { & $oc service restart 2>$null | Out-Null } catch { Write-Warn2 "service restart failed" }
+    $cmdCode = 0
+    try {
+        & $oc service restart 2>$null | Out-Null
+        if ($null -ne $LASTEXITCODE) { $cmdCode = [int]$LASTEXITCODE }
+    } catch {
+        $cmdCode = -1
+    }
+    $deadline = (Get-Date).AddSeconds($WaitSec)
+    $lastPid = $beforePid
+    do {
+        if ($cmdCode -eq -1) { break }
+        Start-Sleep -Milliseconds 600
+        $now = Get-OpenCodeServiceRuntime
+        if ($now) { $lastPid = [int]$now.Pid }
+        if ($now -and ($beforePid -eq 0 -or [int]$now.Pid -ne $beforePid)) {
+            $script:InfoCache = $null
+            $moved = if ($beforePid -gt 0) { [string]$beforePid + " -> " + [string]$now.Pid } else { "started pid " + [string]$now.Pid }
+            Write-Ok ("opencode service ready (" + $moved + ")")
+            $result = [pscustomobject]@{
+                PreviousPid = $beforePid
+                Pid         = [int]$now.Pid
+                Version     = [string]$now.Version
+                Url         = [string]$now.Url
+                Changed     = ($beforePid -gt 0 -and [int]$now.Pid -ne $beforePid)
+            }
+            Write-Timeline "service.restart.ok" ([ordered]@{
+                previousPid = $beforePid
+                pid = [int]$now.Pid
+                version = [string]$now.Version
+                url = [string]$now.Url
+                changed = $result.Changed
+                elapsedMs = [int]((Get-Date) - $started).TotalMilliseconds
+            })
+            return $result
+        }
+    } while ((Get-Date) -lt $deadline)
+    $reason = "timeout"
+    if ($cmdCode -eq -1) { $reason = "exception" }
+    elseif ($cmdCode -ne 0) { $reason = "exit_" + [string]$cmdCode }
+    Write-Timeline "service.restart.failed" ([ordered]@{
+        reason = $reason
+        commandExit = $cmdCode
+        previousPid = $beforePid
+        lastPid = $lastPid
+        elapsedMs = [int]((Get-Date) - $started).TotalMilliseconds
+    })
+    if ($cmdCode -eq -1) { Write-Warn2 "service restart failed" }
+    elseif ($cmdCode -ne 0) { Write-Warn2 ("service restart failed (exit " + [string]$cmdCode + ")") }
+    else { Write-Warn2 ("opencode service did not report a new process within " + $WaitSec + "s") }
+    return $null
+}
+
+function Test-BridgeProcess([int]$ProcessId) {
+    if ($ProcessId -le 0) { return $false }
+    try {
+        $proc = Get-CimInstance Win32_Process -Filter ("ProcessId = " + $ProcessId) -ErrorAction Stop
+        if (-not $proc -or -not $proc.CommandLine) { return $false }
+        return ($proc.CommandLine -match [regex]::Escape($script:BridgeJs))
+    } catch {
+        return $false
+    }
 }
 
 function Get-BridgePid {
     $raw = Read-TextFile $script:PidFile
-    if ($raw -and $raw.Trim() -match "^\d+$") { return [int]$raw.Trim() }
+    if ($raw -and $raw.Trim() -match "^\d+$") {
+        $bridgePid = [int]$raw.Trim()
+        if (Test-BridgeProcess $bridgePid) { return $bridgePid }
+    }
     return 0
 }
 
 function Start-Bridge($cfg) {
     $bridgePid = Get-BridgePid
-    if ($bridgePid -gt 0 -and (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue)) {
+    if ($bridgePid -gt 0) {
         Write-Info "bridge already running (pid $bridgePid)"
         return $true
     }
@@ -746,11 +964,8 @@ function Start-Bridge($cfg) {
 function Stop-Bridge {
     $bridgePid = Get-BridgePid
     if ($bridgePid -gt 0) {
-        $proc = Get-Process -Id $bridgePid -ErrorAction SilentlyContinue
-        if ($proc) {
-            Stop-Process -Id $bridgePid -Force -ErrorAction SilentlyContinue
-            Write-Ok "bridge stopped"
-        }
+        Stop-Process -Id $bridgePid -Force -ErrorAction SilentlyContinue
+        Write-Ok "bridge stopped"
     }
     Remove-Item $script:PidFile -Force -ErrorAction SilentlyContinue
 }
@@ -937,6 +1152,22 @@ function Set-ProxyEnv([string]$Url) {
     }
 }
 
+function Test-ServiceProxyEnv {
+    $service = Get-Json (Join-Path $script:ConfigDir "service.json")
+    if (-not $service -or -not $service.env) { return $false }
+    foreach ($name in @("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")) {
+        $prop = $service.env.PSObject.Properties[$name]
+        if ($prop -and [string]$prop.Value) { return $true }
+    }
+    return $false
+}
+
+function Clear-ServiceProxyEnv {
+    if (-not (Test-ServiceProxyEnv)) { return $false }
+    Set-ProxyEnv ""
+    return $true
+}
+
 function Apply-Proxy($cfg, [switch]$SkipTest) {
     if (-not $cfg.proxy) {
         Set-ProxyEnv ""
@@ -979,6 +1210,671 @@ function Test-IsAdmin {
         return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
     } catch {
         return $false
+    }
+}
+
+# ---------------------------------------------------------------- Arman VPN
+
+function Get-ArmanDataDir {
+    if ($env:OPENCODE_UNLIMITED_ARMAN_DIR) {
+        $candidate = [string]$env:OPENCODE_UNLIMITED_ARMAN_DIR
+        if (Test-Path (Join-Path $candidate "local-api.token")) { return $candidate }
+    }
+    $known = @()
+    if ($env:LOCALAPPDATA) { $known += (Join-Path $env:LOCALAPPDATA "Programs\Arman VPN\user-data") }
+    if ($env:APPDATA) { $known += (Join-Path $env:APPDATA "Arman VPN\user-data") }
+    foreach ($dir in $known) {
+        if ($dir -and (Test-Path (Join-Path $dir "local-api.token"))) { return $dir }
+    }
+    try {
+        $proc = Get-CimInstance Win32_Process -Filter "Name = 'arman-vpn-core.exe'" -ErrorAction Stop | Select-Object -First 1
+        if ($proc -and $proc.CommandLine -match '-data-dir\s+"([^"]+)"') {
+            $dir = $Matches[1]
+            if (Test-Path (Join-Path $dir "local-api.token")) { return $dir }
+        }
+    } catch { }
+    foreach ($dir in $known) { if ($dir -and (Test-Path $dir)) { return $dir } }
+    return ($known | Select-Object -First 1)
+}
+
+function Get-ArmanToken {
+    $dir = Get-ArmanDataDir
+    if (-not $dir) { return "" }
+    $raw = Read-TextFile (Join-Path $dir "local-api.token")
+    if (-not $raw) { return "" }
+    return $raw.Trim()
+}
+
+function Invoke-ArmanRequest([string]$Method, [string]$Path, $Body, [int]$TimeoutSec = 8) {
+    $url = "http://127.0.0.1:10820" + $Path
+    $token = Get-ArmanToken
+    $headers = @{}
+    if ($token) { $headers["Authorization"] = "Bearer " + $token }
+    $params = @{
+        Uri             = $url
+        Method          = $Method
+        Headers         = $headers
+        TimeoutSec      = $TimeoutSec
+        UseBasicParsing = $true
+        ErrorAction     = "Stop"
+    }
+    if ($null -ne $Body) {
+        $params["ContentType"] = "application/json"
+        $params["Body"] = ($Body | ConvertTo-Json -Compress -Depth 5)
+    }
+    try {
+        $resp = Invoke-WebRequest @params
+        $data = $null
+        if ($resp.Content) {
+            try { $data = $resp.Content | ConvertFrom-Json } catch { $data = $resp.Content }
+        }
+        return [pscustomobject]@{ Ok = $true; Status = [int]$resp.StatusCode; Data = $data; Error = "" }
+    } catch {
+        $status = 0
+        $body = ""
+        $resp = $null
+        try { $resp = $_.Exception.Response } catch { }
+        if ($resp) {
+            try { $status = [int]$resp.StatusCode } catch { }
+            try {
+                $stream = $resp.GetResponseStream()
+                if ($stream) {
+                    $reader = New-Object System.IO.StreamReader($stream)
+                    $body = $reader.ReadToEnd()
+                    $reader.Dispose()
+                }
+            } catch { }
+        }
+        if (-not $body) { $body = [string]$_.Exception.Message }
+        if ($body.Length -gt 200) { $body = $body.Substring(0, 200) }
+        return [pscustomobject]@{ Ok = $false; Status = $status; Data = $null; Error = $body }
+    }
+}
+
+function Get-ArmanStatus {
+    $res = Invoke-ArmanRequest "GET" "/api/status" $null 5
+    if ($res.Ok -and $res.Data -and $res.Data.state) { return $res.Data }
+    return $null
+}
+
+function Test-ArmanTunActive {
+    $status = Get-ArmanStatus
+    if (-not $status) { return $null }
+    if ([string]$status.state.phase -ne "running") { return $null }
+    $sys = if ($status.system_proxy) { [string]$status.system_proxy } else { "" }
+    $tun = if ($status.tun -and $status.tun.state) { [string]$status.tun.state } else { "" }
+    if ($sys -eq "tun" -or $tun -eq "on") { return $status }
+    return $null
+}
+
+function Get-ArmanExe {
+    $candidates = @()
+    if ($env:OPENCODE_UNLIMITED_ARMAN_EXE) { $candidates += [string]$env:OPENCODE_UNLIMITED_ARMAN_EXE }
+    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA "Programs\Arman VPN\arman-vpn.exe") }
+    if ($env:APPDATA) { $candidates += (Join-Path $env:APPDATA "Arman VPN\arman-vpn.exe") }
+    foreach ($path in $candidates) {
+        if ($path -and (Test-Path $path)) { return $path }
+    }
+    try {
+        $proc = Get-Process -Name "arman-vpn" -ErrorAction Stop | Select-Object -First 1
+        if ($proc -and $proc.Path -and (Test-Path $proc.Path)) { return [string]$proc.Path }
+    } catch { }
+    return ""
+}
+
+function Test-ArmanInstalled {
+    if (Get-ArmanExe) { return $true }
+    $dir = Get-ArmanDataDir
+    return [bool]($dir -and (Test-Path (Join-Path $dir "config.json")))
+}
+
+function Wait-ArmanStatus([int]$Seconds = 30) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        $status = Get-ArmanStatus
+        if ($status) { return $status }
+        if ((Get-Date) -ge $deadline) { break }
+        Start-Sleep -Milliseconds 700
+    } while ($true)
+    return $null
+}
+
+function Start-ArmanClient([int]$WaitSeconds = 30) {
+    $status = Wait-ArmanStatus 5
+    if ($status) { return $status }
+    $exe = Get-ArmanExe
+    if (-not $exe) { return $null }
+    Write-Info "starting Arman VPN client"
+    try {
+        Start-Process -FilePath $exe -ArgumentList "--autostart" | Out-Null
+    } catch {
+        try { Start-Process -FilePath $exe | Out-Null } catch { return $null }
+    }
+    return Wait-ArmanStatus $WaitSeconds
+}
+
+function Enable-ArmanTun([int]$StartWaitSec = 30, [int]$PowerWaitSec = 30) {
+    $status = Get-ArmanStatus
+    if (-not $status) {
+        $status = Start-ArmanClient $StartWaitSec
+        if (-not $status) { return $null }
+    }
+    $active = Test-ArmanTunActive
+    if ($active) { return $active }
+    $phase = if ($status.state -and $status.state.phase) { [string]$status.state.phase } else { "unknown" }
+    if ($phase -ne "running") {
+        Write-Info ("arman    : phase " + $phase + ", turning the proxy on")
+        $on = Invoke-ArmanRequest "POST" "/api/power" @{ on = $true } 10
+        if (-not $on.Ok) { Write-Warn2 ("Arman power on failed: " + $on.Error) }
+    }
+    $deadline = (Get-Date).AddSeconds($PowerWaitSec)
+    do {
+        Start-Sleep -Milliseconds 700
+        $active = Test-ArmanTunActive
+        if ($active) { return $active }
+    } while ((Get-Date) -lt $deadline)
+    return $null
+}
+
+function Get-ArmanLocations {
+    $res = Invoke-ArmanRequest "GET" "/api/locations" $null 8
+    if ($res.Ok -and $res.Data -and $res.Data.locations) { return $res.Data }
+    return $null
+}
+
+function Update-ArmanLocations([switch]$RefreshPing, [int]$MaxAgeSeconds = 300) {
+    $loc = Get-ArmanLocations
+    if (-not $loc) { return $null }
+    $needPing = [bool]$RefreshPing
+    if (-not $needPing) {
+        $stale = $true
+        if ($loc.pinged_at) {
+            try {
+                $when = [DateTimeOffset]::Parse([string]$loc.pinged_at).ToUniversalTime()
+                $age = ([DateTimeOffset]::UtcNow - $when).TotalSeconds
+                if ($age -ge 0 -and $age -le $MaxAgeSeconds) { $stale = $false }
+            } catch { $stale = $true }
+        }
+        if ($stale) { $needPing = $true }
+        $missing = @($loc.locations | Where-Object { ([string]$_.code) -match '^[A-Z]{2}$' -and ($null -eq $_.ping_ms -or [int]$_.ping_ms -le 0) })
+        if ($missing.Count -gt 0) { $needPing = $true }
+    }
+    if ($needPing) {
+        $codes = @($loc.locations | ForEach-Object { [string]$_.code } | Where-Object { $_ })
+        if ($codes.Count -gt 0) {
+            $res = Invoke-ArmanRequest "POST" "/api/locations/ping" @{ codes = $codes } 30
+            if ($res.Ok) {
+                $fresh = Get-ArmanLocations
+                if ($fresh) { $loc = $fresh }
+            } else {
+                Write-Info ("arman ping refresh failed: " + $res.Error)
+            }
+        }
+    }
+    return $loc
+}
+
+function Get-ArmanPingValue($Item) {
+    if (-not $Item -or $null -eq $Item.ping_ms) { return 0 }
+    try { return [int]$Item.ping_ms } catch { return 0 }
+}
+
+function Get-ArmanRankedLocations($LocationData) {
+    if (-not $LocationData -or -not $LocationData.locations) { return @() }
+    $items = @($LocationData.locations | Where-Object { ([string]$_.code) -match '^[A-Z]{2}$' })
+    if (-not $items.Count) { return @() }
+    return @($items | Sort-Object @{ Expression = { $p = Get-ArmanPingValue $_; if ($p -le 0) { 99999 } else { $p } } }, @{ Expression = { [string]$_.code } })
+}
+
+function Get-VpnState {
+    $saved = Get-Json $script:VpnStateFile
+    $state = [ordered]@{
+        lastCode   = ""
+        lastName   = ""
+        lastIp     = ""
+        lastExitV4 = ""
+        lastExitV6 = ""
+        lastAt     = ""
+        gate       = @()
+    }
+    if ($saved) {
+        foreach ($name in @("lastCode", "lastName", "lastIp", "lastExitV4", "lastExitV6", "lastAt")) {
+            $prop = $saved.PSObject.Properties[$name]
+            if ($prop -and $null -ne $prop.Value) { $state[$name] = [string]$prop.Value }
+        }
+        if ($saved.gate) { $state.gate = @($saved.gate | ForEach-Object { [long]$_ }) }
+    }
+    return [pscustomobject]$state
+}
+
+function Save-VpnState($State) {
+    $payload = [ordered]@{
+        lastCode   = [string]$State.lastCode
+        lastName   = [string]$State.lastName
+        lastIp     = [string]$State.lastIp
+        lastExitV4 = [string]$State.lastExitV4
+        lastExitV6 = [string]$State.lastExitV6
+        lastAt     = [string]$State.lastAt
+        gate       = @($State.gate | ForEach-Object { [long]$_ } | Sort-Object)
+    }
+    Write-TextFile $script:VpnStateFile ($payload | ConvertTo-Json -Depth 5)
+}
+
+function Test-VpnRotateGate([int]$Max = 20, [int]$WindowSeconds = 1800) {
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $state = Get-VpnState
+    $keep = @()
+    foreach ($stamp in @($state.gate)) {
+        $t = [long]$stamp
+        if ($t -le $now -and ($now - $t) -lt $WindowSeconds) { $keep += $t }
+    }
+    if ($keep.Count -ge $Max) { return $false }
+    $keep += $now
+    $state.gate = @($keep)
+    Save-VpnState $state
+    return $true
+}
+
+function Select-NextArmanLocation($Ranked, [string]$CurrentCode, $State, [string[]]$Exclude) {
+    $list = @($Ranked)
+    if ($list.Count -eq 0) { return $null }
+    $blocked = @()
+    if ($CurrentCode) { $blocked += $CurrentCode }
+    if ($Exclude) { $blocked += @($Exclude) }
+    $startAt = 0
+    $lastCode = if ($State -and $State.lastCode) { [string]$State.lastCode } else { "" }
+    if ($lastCode -and $lastCode -eq $CurrentCode) {
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ([string]$list[$i].code -eq $lastCode) { $startAt = ($i + 1) % $list.Count; break }
+        }
+    }
+    for ($step = 0; $step -lt $list.Count; $step++) {
+        $item = $list[($startAt + $step) % $list.Count]
+        if ($blocked -notcontains [string]$item.code) { return $item }
+    }
+    return $null
+}
+
+function Wait-ArmanSwitch([string]$Code, [string]$BeforeV4, [string]$BeforeV6, [int]$TimeoutSec = 30) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    do {
+        Start-Sleep -Milliseconds 500
+        $status = Test-ArmanTunActive
+        if ($status) {
+            $sel = [string]$status.selection
+            $v4 = if ($status.exit) { [string]$status.exit.ipv4 } else { "" }
+            $v6 = if ($status.exit) { [string]$status.exit.ipv6 } else { "" }
+            $moved = $false
+            if ($BeforeV4 -and $v4 -and $v4 -ne $BeforeV4) { $moved = $true }
+            elseif (-not $BeforeV4 -and $v4) { $moved = $true }
+            elseif ($BeforeV6 -and $v6 -and $v6 -ne $BeforeV6) { $moved = $true }
+            if ($sel -eq $Code -and $moved) { return $status }
+        }
+    } while ((Get-Date) -lt $deadline)
+    return $null
+}
+
+function Invoke-VpnRotate([switch]$RefreshPing, [switch]$NoClear, [switch]$NoRefresh, [int]$MaxTries = 3, [int]$TimeoutSec = 30) {
+    $status = Test-ArmanTunActive
+    if (-not $status) {
+        Write-Timeline "vpn.rotate.failed" ([ordered]@{ reason = "tun_not_active"; maxTries = $MaxTries })
+        Write-Warn2 "Arman VPN TUN is not active (open the client and turn the proxy on)"
+        return $null
+    }
+    $current = [string]$status.selection
+    $beforeV4 = if ($status.exit) { [string]$status.exit.ipv4 } else { "" }
+    $beforeV6 = if ($status.exit) { [string]$status.exit.ipv6 } else { "" }
+    $shown = if ($beforeV4) { $beforeV4 } elseif ($beforeV6) { $beforeV6 } else { "unknown" }
+    Write-Timeline "vpn.rotate.begin" ([ordered]@{
+        current = $current
+        exitV4 = $beforeV4
+        exitV6 = $beforeV6
+        refreshPing = [bool]$RefreshPing
+        noRefresh = [bool]$NoRefresh
+        maxTries = $MaxTries
+    })
+    Write-Info ("arman   : " + $current + "  exit " + $shown)
+    if ($RefreshPing) { Write-Info "ping    : testing every location with Arman" }
+    $loc = Update-ArmanLocations -RefreshPing:$RefreshPing
+    if (-not $loc) {
+        Write-Timeline "vpn.rotate.failed" ([ordered]@{ reason = "locations_unreadable"; current = $current })
+        Write-Warn2 "Arman locations unreadable"
+        return $null
+    }
+    $ranked = @(Get-ArmanRankedLocations $loc)
+    if ($ranked.Count -lt 2) {
+        Write-Timeline "vpn.rotate.failed" ([ordered]@{ reason = "not_enough_locations"; current = $current; count = $ranked.Count })
+        Write-Warn2 ("not enough Arman locations to rotate (" + $ranked.Count + ")")
+        return $null
+    }
+    if ($RefreshPing) {
+        Write-Info ("ping    : fastest " + [string]$ranked[0].code + " " + (Get-ArmanPingValue $ranked[0]) + " ms")
+    }
+    $state = Get-VpnState
+    $exclude = @()
+    for ($attempt = 1; $attempt -le $MaxTries; $attempt++) {
+        $pick = Select-NextArmanLocation $ranked $current $state $exclude
+        if (-not $pick) { break }
+        $code = [string]$pick.code
+        $exclude += $code
+        $ping = Get-ArmanPingValue $pick
+        Write-Info ("switch  : " + $current + " -> " + $code + "  " + [string]$pick.name + "  [" + $ping + " ms]")
+        Write-Timeline "vpn.switch.request" ([ordered]@{
+            attempt = $attempt
+            from = $current
+            to = $code
+            name = [string]$pick.name
+            pingMs = $ping
+        })
+        $res = Invoke-ArmanRequest "POST" "/api/location" @{ country = $code } 10
+        if (-not $res.Ok) {
+            Write-Timeline "vpn.switch.refused" ([ordered]@{ attempt = $attempt; code = $code; error = [string]$res.Error })
+            Write-Warn2 ("Arman refused the location: " + $res.Error)
+            continue
+        }
+        $after = Wait-ArmanSwitch $code $beforeV4 $beforeV6 $TimeoutSec
+        if (-not $after) {
+            Write-Timeline "vpn.switch.timeout" ([ordered]@{ attempt = $attempt; code = $code; timeoutSec = $TimeoutSec })
+            Write-Warn2 ("switch to " + $code + " did not come up in " + $TimeoutSec + "s")
+            $alive = Test-ArmanTunActive
+            if ($alive) {
+                if ($alive.exit) {
+                    $beforeV4 = [string]$alive.exit.ipv4
+                    $beforeV6 = [string]$alive.exit.ipv6
+                }
+                $current = [string]$alive.selection
+            }
+            continue
+        }
+        $newV4 = if ($after.exit) { [string]$after.exit.ipv4 } else { "" }
+        $newV6 = if ($after.exit) { [string]$after.exit.ipv6 } else { "" }
+        $trace = $null
+        for ($probe = 0; $probe -lt 3; $probe++) {
+            $trace = Get-EgressTrace "" -Force -TimeoutSec 8
+            if ($trace -and $trace.Ip) { break }
+            Start-Sleep -Milliseconds 700
+        }
+        $traceIp = if ($trace -and $trace.Ip) { [string]$trace.Ip } else { "" }
+        if (-not $traceIp) {
+            Write-Timeline "vpn.trace_missing" ([ordered]@{ code = $code; stage = "after_switch"; exitV4 = $newV4; exitV6 = $newV6 })
+            Write-Warn2 "Arman reports a new exit, but the trace probe has not answered yet"
+        }
+        $state.lastCode = $code
+        $state.lastName = [string]$pick.name
+        $state.lastIp = if ($traceIp) { $traceIp } elseif ($newV4) { $newV4 } else { $newV6 }
+        $state.lastExitV4 = $newV4
+        $state.lastExitV6 = $newV6
+        $state.lastAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        Save-VpnState $state
+        $dbSummary = ""
+        if (-not $NoClear) { $dbSummary = Remove-StuckErrors }
+        $refresh = $null
+        $postIp = ""
+        if (-not $NoRefresh) {
+            $refresh = Restart-Service
+            if ($refresh) {
+                $stillOn = Test-ArmanTunActive
+                if (-not $stillOn) {
+                    Write-Timeline "vpn.post_restart_failed" ([ordered]@{ reason = "tun_not_active"; code = $code })
+                    Write-Warn2 "Arman TUN is no longer active after the OpenCode service restart"
+                    $refresh = $null
+                } else {
+                    $postTrace = Get-EgressTrace "" -Force -TimeoutSec 8
+                    if ($postTrace -and $postTrace.Ip) {
+                        $postIp = [string]$postTrace.Ip
+                        if ($postIp -ne $state.lastIp) {
+                            Write-Timeline "vpn.route_changed" ([ordered]@{ before = [string]$state.lastIp; after = $postIp })
+                            Write-Warn2 ("route changed during service restart: " + $state.lastIp + " -> " + $postIp)
+                            $state.lastIp = $postIp
+                            Save-VpnState $state
+                        }
+                    } else {
+                        Write-Timeline "vpn.post_restart_failed" ([ordered]@{ reason = "trace_no_answer"; code = $code })
+                        Write-Warn2 "trace probe after the service restart did not answer"
+                    }
+                }
+            }
+        }
+        $result = [pscustomobject]@{
+            Code               = $code
+            Name               = [string]$pick.name
+            PingMs             = $ping
+            PreviousCode       = $current
+            BeforeV4           = $beforeV4
+            BeforeV6           = $beforeV6
+            ExitV4             = $newV4
+            ExitV6             = $newV6
+            TraceIp            = $traceIp
+            TraceCountry       = if ($trace -and $trace.Country) { [string]$trace.Country } else { "" }
+            PostRefreshIp      = $postIp
+            DbClear            = $dbSummary
+            ServiceRefreshed   = [bool]$refresh
+            ServiceBeforePid   = if ($refresh) { [int]$refresh.PreviousPid } else { 0 }
+            ServicePid         = if ($refresh) { [int]$refresh.Pid } else { 0 }
+            Attempts           = $attempt
+            At                 = $state.lastAt
+        }
+        Write-Timeline "vpn.rotate.ok" $result
+        return $result
+    }
+    Write-Timeline "vpn.rotate.failed" ([ordered]@{ reason = "no_location_accepted"; current = $current; maxTries = $MaxTries })
+    Write-Warn2 "Arman rotation: no location accepted the switch"
+    return $null
+}
+
+function Show-ArmanLocations([switch]$RefreshPing) {
+    Write-Step "==> Arman VPN locations (ping order)"
+    $loc = Update-ArmanLocations -RefreshPing:$RefreshPing
+    if (-not $loc) {
+        Write-Bad "Arman VPN API is not answering at http://127.0.0.1:10820"
+        Write-Info "open the Arman VPN client first"
+        return
+    }
+    $ranked = @(Get-ArmanRankedLocations $loc)
+    if (-not $ranked.Count) {
+        Write-Warn2 "no locations reported"
+        return
+    }
+    $status = Get-ArmanStatus
+    $current = if ($status -and $status.selection) { [string]$status.selection } else { "" }
+    $state = Get-VpnState
+    $next = Select-NextArmanLocation $ranked $current $state @()
+    $nextCode = if ($next) { [string]$next.code } else { "" }
+    $pingedAt = if ($loc.pinged_at) { [string]$loc.pinged_at } else { "unknown" }
+    Write-Info ("pinged  : " + $pingedAt + "  (Arman measures from this machine)")
+    foreach ($item in $ranked) {
+        $code = [string]$item.code
+        $mark = if ($code -eq $current) { "*" } elseif ($code -eq $nextCode) { ">" } else { " " }
+        $ping = Get-ArmanPingValue $item
+        Write-Info ($mark + " " + $code.PadRight(3) + " " + ([string]$item.name).PadRight(20) + " " + ([string]$ping).PadLeft(4) + " ms  " + [string]$item.server)
+    }
+    Write-Info "* current   > next by ping"
+}
+
+function Show-VpnStatus {
+    Write-Step "==> Arman VPN"
+    $status = Get-ArmanStatus
+    $state = Get-VpnState
+    $watchPid = Get-WatcherPid
+    $watchUp = $watchPid -gt 0 -and (Get-Process -Id $watchPid -ErrorAction SilentlyContinue)
+    $live = Test-PluginLive
+    if (-not $status) {
+        Write-Warn2 "API      : not reachable at http://127.0.0.1:10820 (is the Arman VPN client open?)"
+    } else {
+        $phase = [string]$status.state.phase
+        $tunOn = ($status.tun -and [string]$status.tun.state -eq "on") -or ([string]$status.system_proxy -eq "tun")
+        $sys = if ($status.system_proxy) { [string]$status.system_proxy } else { "?" }
+        Write-Info ("state    : " + $phase + ", tun " + $(if ($tunOn) { "on" } else { "off" }) + ", system " + $sys)
+        $sel = if ($status.selection) { [string]$status.selection } else { "" }
+        $selName = if ($status.selection_name) { [string]$status.selection_name } else { "" }
+        $upstream = if ($status.proxy -and $status.proxy.upstream) { [string]$status.proxy.upstream } else { "" }
+        Write-Info ("location : " + $sel + " " + $selName + $(if ($upstream) { "  " + $upstream } else { "" }))
+        if ($status.exit) {
+            if ($status.exit.ipv4) { Write-Info ("exit v4  : " + [string]$status.exit.ipv4) }
+            if ($status.exit.ipv6) { Write-Info ("exit v6  : " + [string]$status.exit.ipv6) }
+        }
+        $loc = Get-ArmanLocations
+        $ranked = @(Get-ArmanRankedLocations $loc)
+        if ($ranked.Count -gt 0) {
+            $top = @($ranked | Select-Object -First 5 | ForEach-Object { [string]$_.code + " " + (Get-ArmanPingValue $_) + "ms" })
+            Write-Info ("ping top : " + ($top -join "  "))
+            $next = Select-NextArmanLocation $ranked $sel $state @()
+            if ($next) { Write-Info ("next     : " + [string]$next.code + " " + [string]$next.name + "  [" + (Get-ArmanPingValue $next) + " ms]") }
+        }
+    }
+    if ($state.lastCode) {
+        Write-Info ("last move: " + $state.lastCode + " " + $state.lastName + " at " + $state.lastAt + $(if ($state.lastExitV4) { ", exit " + $state.lastExitV4 } else { "" }))
+    }
+    Write-Info ("watcher  : " + $(if ($watchUp) { "running (pid " + $watchPid + ")" } else { "stopped" }))
+    Write-Info ("timeline : " + $script:TimelineFile)
+    Write-Info ("autostart: " + (Get-AutoStartState))
+    Write-Info ("plugin   : " + $(if ($live) { "loaded " + $live.version + " in opencode " + $live.appVersion } else { Get-PluginState }))
+    if (-not ($watchUp -and (Test-ArmanTunActive))) {
+        Write-Info "start auto: opencode-unlimited vpn on"
+    }
+}
+
+function Cmd-VpnOn {
+    Write-Step "==> Arman VPN auto mode"
+    $status = Enable-ArmanTun -StartWaitSec 45 -PowerWaitSec 45
+    if (-not $status) {
+        $api = Get-ArmanStatus
+        if (-not $api) {
+            Write-Bad "Arman VPN is not answering at http://127.0.0.1:10820"
+            Write-Info "install/open Arman VPN once, set TUN mode, then rerun: opencode-unlimited vpn on"
+        } else {
+            Write-Bad "Arman VPN did not reach the running TUN state"
+            Write-Info "make sure Arman is set to TUN mode, then rerun: opencode-unlimited vpn on"
+        }
+        return
+    }
+    $code = [string]$status.selection
+    $v4 = if ($status.exit) { [string]$status.exit.ipv4 } else { "" }
+    $v6 = if ($status.exit) { [string]$status.exit.ipv6 } else { "" }
+    $shown = if ($v4) { $v4 } elseif ($v6) { $v6 } else { "exit not reported yet" }
+    Write-Ok ("Arman TUN on: " + $code + "  " + $shown)
+
+    Stop-Bridge
+    $cfg = Get-Config
+    $hadProxy = [bool]$cfg.proxy
+    $hadServiceProxy = Test-ServiceProxyEnv
+    $cfg.proxy = ""
+    $cfg.ipMode = "manual"
+    $cfg.egressProvider = "arman"
+    $cfg.autoMode = $true
+    Save-Config $cfg
+    if ($hadProxy -or $hadServiceProxy) {
+        Clear-ServiceProxyEnv | Out-Null
+        Write-Info "opencode service proxy cleared; Arman TUN carries the traffic"
+    } else {
+        Write-Info "service proxy: direct (Arman TUN carries the traffic)"
+    }
+    $refresh = Restart-Service
+    if ($refresh) {
+        Write-Ok "opencode service now uses the active Arman exit"
+    } else {
+        Write-Warn2 "opencode service did not confirm a fresh process"
+    }
+
+    $installedVersion = ""
+    $pluginStart = [DateTime]::UtcNow
+    if (Install-Plugin) {
+        Set-PluginEnabled $true
+        $installedVersion = Get-InstalledPluginVersion
+        $live = Test-PluginLive
+        if ($live -and $installedVersion -and [string]$live.version -eq $installedVersion) {
+            Write-Ok ("shield loaded: plugin " + $live.version + " in opencode " + $live.appVersion)
+        } else {
+            $live = Wait-PluginLive 8 $pluginStart
+            if (-not $live) {
+                $info = Get-OpenCodeInfo
+                if ($info.exe -and $info.running) {
+                    try { & $info.exe reload 2>$null | Out-Null } catch { }
+                }
+                $live = Wait-PluginLive 6 $pluginStart
+            }
+            if ($live) { Write-Ok ("shield loaded: plugin " + $live.version + " in opencode " + $live.appVersion) }
+            else { Write-Warn2 "shield installed and listed, but OpenCode has not reported a fresh load; run: opencode-unlimited plugin verify" }
+        }
+    }
+
+    $loc = Update-ArmanLocations
+    if ($loc) {
+        $ranked = @(Get-ArmanRankedLocations $loc)
+        if ($ranked.Count -gt 0) {
+            $top = @($ranked | Select-Object -First 4 | ForEach-Object { [string]$_.code + " " + (Get-ArmanPingValue $_) + "ms" })
+            Write-Info ("ping order: " + ($top -join "  "))
+            $next = Select-NextArmanLocation $ranked $code (Get-VpnState) @()
+            if ($next) { Write-Info ("on limit  : moves to " + [string]$next.code + " " + [string]$next.name + "  [" + (Get-ArmanPingValue $next) + " ms]") }
+        }
+    }
+
+    Write-Step ""
+    Stop-WatcherDaemon
+    $watcherUp = Start-WatcherDaemon
+    $auto = Install-AutoStart
+    $cfg.autoStart = [bool]$auto
+    Save-Config $cfg
+    Write-Step ""
+    if ($watcherUp) { Write-Ok "auto mode: Arman TUN + shield plugin + watcher" }
+    else { Write-Warn2 "Arman TUN and shield are ready, but the watcher did not stay up" }
+    Write-Info "autostart: Startup folder launcher (no admin rights required)"
+    Write-Info "each new free-limit line moves Arman in ping order, restarts the OpenCode service, and ignores lines from the old server run"
+    Write-Info "timeline : all limit, VPN, script and service events go to $($script:TimelineFile)"
+    Write-Info "manual switch: opencode-unlimited vpn next"
+    Write-Info "status       : opencode-unlimited vpn status"
+    Write-Info "stop watcher : opencode-unlimited off  (Arman and the plugin stay as they are)"
+    Write-Timeline "vpn.on.done" ([ordered]@{
+        selection = $code
+        serviceRefreshed = [bool]$refresh
+        servicePid = if ($refresh) { [int]$refresh.Pid } else { 0 }
+        watcher = [bool]$watcherUp
+        autostart = [bool]$auto
+        timeline = $script:TimelineFile
+    })
+}
+
+function Cmd-Vpn {
+    $sub = if ($Rest.Count -ge 1) { ([string]$Rest[0]).ToLowerInvariant() } else { "status" }
+    switch ($sub) {
+        "on" { Cmd-VpnOn }
+        "auto" { Cmd-VpnOn }
+        "next" {
+            Write-Step "==> Arman VPN rotate"
+            $refresh = $Rest -contains "-Ping" -or $Rest -contains "--ping"
+            $noClear = $Rest -contains "-NoClear" -or $Rest -contains "--no-clear"
+            $noRefresh = $Rest -contains "-NoRefresh" -or $Rest -contains "--no-refresh"
+            $maxTries = Get-RestInt @("-Tries", "--tries") 3
+            $result = Invoke-VpnRotate -RefreshPing:$refresh -NoClear:$noClear -NoRefresh:$noRefresh -MaxTries $maxTries
+            Write-Step ""
+            if ($result) {
+                Write-Ok ("Arman: " + $result.PreviousCode + " -> " + $result.Code + " " + $result.Name + "  [" + $result.PingMs + " ms]")
+                if ($result.ExitV4) { Write-Info ("exit v4 : " + $(if ($result.BeforeV4) { $result.BeforeV4 + " -> " } else { "" }) + $result.ExitV4) }
+                if ($result.ExitV6) { Write-Info ("exit v6 : " + $(if ($result.BeforeV6) { $result.BeforeV6 + " -> " } else { "" }) + $result.ExitV6) }
+                if ($result.TraceIp) { Write-Info ("trace   : " + $result.TraceIp + $(if ($result.TraceCountry) { "  " + $result.TraceCountry } else { "" })) }
+                if ($result.PostRefreshIp) { Write-Info ("post    : " + $result.PostRefreshIp + " after service restart") }
+                if ($result.ServiceRefreshed) {
+                    Write-Ok "OpenCode service refreshed on the new exit; resend your last prompt in the same session"
+                } elseif ($noRefresh) {
+                    Write-Warn2 "service refresh skipped (-NoRefresh); OpenCode may still be on the old connection"
+                } else {
+                    Write-Warn2 "OpenCode service did not confirm a fresh process; restart OpenCode or rerun: opencode-unlimited vpn next"
+                }
+            } else {
+                Write-Bad "could not rotate Arman VPN"
+                Write-Info "check: opencode-unlimited vpn status (Arman must be open and in TUN mode)"
+            }
+        }
+        "list" {
+            $refresh = $Rest -contains "-Ping" -or $Rest -contains "--ping"
+            Show-ArmanLocations -RefreshPing:$refresh
+        }
+        "ping" { Show-ArmanLocations -RefreshPing }
+        "status" { Show-VpnStatus }
+        default {
+            Write-Bad ("unknown vpn action: " + $sub)
+            Write-Info "actions: status, list [-Ping], ping, next [-Ping] [-NoRefresh] [-Tries N], on (same as auto)"
+        }
     }
 }
 
@@ -1281,6 +2177,12 @@ function Test-RotateGate {
 }
 
 function Cmd-Hunt {
+    if (Test-ArmanTunActive) {
+        Write-Bad "Arman VPN TUN is active"
+        Write-Info "proxy hunting would conflict with the TUN route; use: opencode-unlimited vpn next"
+        Write-Info "to use the proxy pool, turn Arman VPN off first"
+        return
+    }
     $cfg = Get-Config
     $tries = Get-RestInt @("-Tries", "--tries", "-n") 6
     $minutes = Get-RestInt @("-Minutes", "--minutes", "-m") 10
@@ -1308,6 +2210,30 @@ function Cmd-Hunt {
     }
 }
 
+function Cmd-Timeline {
+    $tail = Get-RestInt @("-Tail", "--tail", "-n") 40
+    if ($tail -lt 1) { $tail = 1 }
+    if ($Rest -contains "-Path" -or $Rest -contains "--path") {
+        Write-Step $script:TimelineFile
+        if (Test-Path $script:TimelinePrevFile) { Write-Info ("previous: " + $script:TimelinePrevFile) }
+        return
+    }
+    if ($Rest -contains "-Clear" -or $Rest -contains "--clear") {
+        Remove-Item -LiteralPath $script:TimelineFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $script:TimelinePrevFile -Force -ErrorAction SilentlyContinue
+        Write-Ok ("timeline cleared: " + $script:TimelineFile)
+        return
+    }
+    $events = @(Read-TimelineEvents)
+    if (-not $events.Count) {
+        Write-Info ("timeline is empty: " + $script:TimelineFile)
+        return
+    }
+    $slice = if ($events.Count -gt $tail) { @($events[($events.Count - $tail)..($events.Count - 1)]) } else { $events }
+    Write-Step ("==> timeline (last " + $slice.Count + " of " + $events.Count + " events, " + $script:TimelineFile + ")")
+    foreach ($event in $slice) { Write-Host ("  " + (Format-TimelineEvent $event)) }
+}
+
 function Cmd-Watch {
     $follow = $Rest -contains "-Follow" -or $Rest -contains "--follow" -or $Rest -contains "-f"
     $auto = $Rest -contains "-Auto" -or $Rest -contains "--auto"
@@ -1318,20 +2244,52 @@ function Cmd-Watch {
     $scanArgs = @("scan")
     if ($all) { $scanArgs += "--reset" }
     $first = $true
+    $staleRun = ""
+    $staleRunAt = [DateTime]::MinValue
+    $monitor = New-TimelineMonitorState
     while ($true) {
+        if ($follow) { Update-TimelineMonitor $monitor }
         $scan = $null
         try { $scan = (Invoke-NodeHelper $helper $scanArgs) | ConvertFrom-Json } catch { $scan = $null }
         if (-not $scan -or -not $scan.file) {
+            Write-Timeline "watch.scan_failed" ([ordered]@{ follow = $follow; auto = $auto })
             Write-Bad "no opencode log found, start opencode once"
             return
         }
+        $events = @($scan.events)
         if ($first) {
             Write-Info ("log    : " + $scan.file)
             Write-Info ("offset : " + $scan.from + " -> " + $scan.offset)
+            Write-Timeline "watch.start" ([ordered]@{
+                follow = $follow
+                auto = $auto
+                all = $all
+                log = [string]$scan.file
+                offset = [long]$scan.offset
+                events = $events.Count
+            })
             $first = $false
             $scanArgs = @("scan")
         }
-        $events = @($scan.events)
+        foreach ($rawEvent in $events) {
+            if ($rawEvent.kind -eq "rotate") {
+                Write-Timeline "limit.detected" ([ordered]@{
+                    at = [string]$rawEvent.at
+                    run = [string]$rawEvent.run
+                    message = [string]$rawEvent.message
+                    reason = [string]$rawEvent.reason
+                    log = [string]$scan.file
+                    offset = [long]$scan.offset
+                })
+            } elseif ($rawEvent.kind -eq "ask") {
+                Write-Timeline "limit.rate" ([ordered]@{
+                    at = [string]$rawEvent.at
+                    run = [string]$rawEvent.run
+                    message = [string]$rawEvent.message
+                    reason = [string]$rawEvent.reason
+                })
+            }
+        }
         if (-not $events.Count -and -not $follow) {
             Write-Ok "no free-limit line in the new part of the log"
             Write-Info "pass -all to rescan the whole file, -follow to keep tailing"
@@ -1342,6 +2300,10 @@ function Cmd-Watch {
         }
         $rotateSeen = 0
         $handled = $false
+        if ($staleRun -and ((Get-Date) - $staleRunAt).TotalSeconds -gt 600) {
+            Write-Timeline "stale_run.expired" ([ordered]@{ run = $staleRun })
+            $staleRun = ""
+        }
         foreach ($event in $events) {
             $local = if ($event.at) { ([DateTime]$event.at).ToLocalTime() } else { Get-Date }
             $when = if ($local.Date -eq (Get-Date).Date) { $local.ToString("HH:mm:ss") } else { $local.ToString("MM-dd HH:mm") }
@@ -1349,32 +2311,100 @@ function Cmd-Watch {
             $reasonText = if ($event.reason) { "  [" + $event.reason + "]" } else { "" }
             if ($event.kind -eq "rotate") {
                 $rotateSeen += 1
-                Write-Bad ("limit at " + $when + "   " + $label + $reasonText + "  run=" + $event.run)
-                if (-not $auto) { continue }
-                if (-not (Test-RotateGate)) {
-                    Write-Warn2 "rotation gate: 5 moves per 30 minutes, holding"
+                $eventRun = [string]$event.run
+                if ($auto -and $eventRun -and $staleRun -and $eventRun -eq $staleRun) {
+                    Write-Timeline "limit.ignored" ([ordered]@{
+                        run = $eventRun
+                        staleRun = $staleRun
+                        at = [string]$event.at
+                        reason = "old_server_run"
+                    })
+                    Write-Info ("old server run " + $eventRun + " limit line ignored; waiting for the refreshed service")
                     continue
                 }
+                Write-Bad ("limit at " + $when + "   " + $label + $reasonText + "  run=" + $eventRun)
+                if (-not $auto) { continue }
                 $cfg = Get-Config
-                $trace = Invoke-Hunt $cfg 4 8 "" ""
-                if ($trace) {
-                    Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country)
-                    Write-Info "send the prompt again, the new block is in place"
-                    $handled = $true
-                    if ($follow) { return }
-                } else {
-                    Write-Warn2 "no usable route yet, still watching"
+                $provider = [string]$cfg.egressProvider
+                $vpnStatus = Test-ArmanTunActive
+                if (-not $vpnStatus -and $provider -eq "arman") {
+                    Write-Info "Arman TUN is not active, bringing it back"
+                    $vpnStatus = Enable-ArmanTun -StartWaitSec 15 -PowerWaitSec 30
                 }
+                if ($vpnStatus) {
+                    if (-not (Test-VpnRotateGate)) {
+                        Write-Timeline "rotation.hold" ([ordered]@{ run = $eventRun; provider = "arman"; reason = "gate_20_per_30m" })
+                        Write-Warn2 "Arman rotation gate: 20 moves per 30 minutes, holding"
+                    } else {
+                        Write-Info ("Arman TUN is active (" + [string]$vpnStatus.selection + "), rotating it")
+                        Write-Timeline "rotation.dispatch" ([ordered]@{ run = $eventRun; provider = "arman"; selection = [string]$vpnStatus.selection })
+                        $vpnMove = Invoke-VpnRotate -MaxTries 3
+                        if ($vpnMove) {
+                            $exitText = if ($vpnMove.ExitV4) { $vpnMove.ExitV4 } elseif ($vpnMove.ExitV6) { $vpnMove.ExitV6 } else { $vpnMove.TraceIp }
+                            Write-Ok ("Arman moved: " + $vpnMove.PreviousCode + " -> " + $vpnMove.Code + " " + $vpnMove.Name + "  exit " + $exitText)
+                            if ($vpnMove.ServiceRefreshed) {
+                                $staleRun = $eventRun
+                                $staleRunAt = Get-Date
+                                Write-Timeline "stale_run.set" ([ordered]@{
+                                    oldRun = $eventRun
+                                    previousServicePid = [int]$vpnMove.ServiceBeforePid
+                                    servicePid = [int]$vpnMove.ServicePid
+                                    exitV4 = [string]$vpnMove.ExitV4
+                                    traceIp = [string]$vpnMove.TraceIp
+                                })
+                                Write-Ok "OpenCode service restarted on the new exit; the shield plugin stays loaded"
+                                Write-Info "waiting for a fresh line from the new server run; resend your last prompt in the same session"
+                            } else {
+                                Write-Warn2 "Arman moved, but the OpenCode service was not refreshed; the next fresh line will try again"
+                            }
+                            $handled = $true
+                        } else {
+                            Write-Warn2 "Arman rotation failed, the next limit line will try again"
+                        }
+                    }
+                } elseif ($provider -eq "arman") {
+                    Write-Timeline "rotation.hold" ([ordered]@{ run = $eventRun; provider = "arman"; reason = "tun_down" })
+                    Write-Warn2 "Arman TUN is still down; keeping Arman mode and leaving the proxy pool alone"
+                } elseif (-not (Test-RotateGate)) {
+                    Write-Timeline "rotation.hold" ([ordered]@{ run = $eventRun; provider = "proxy"; reason = "gate_5_per_30m" })
+                    Write-Warn2 "rotation gate: 5 moves per 30 minutes, holding"
+                } else {
+                    Write-Timeline "rotation.dispatch" ([ordered]@{ run = $eventRun; provider = "proxy" })
+                    $trace = Invoke-Hunt $cfg 4 8 "" ""
+                    if ($trace) {
+                        Remove-StuckErrors
+                        Write-Timeline "rotation.hunt_ok" ([ordered]@{
+                            run = $eventRun
+                            provider = "proxy"
+                            ip = [string]$trace.Ip
+                            country = [string]$trace.Country
+                        })
+                        Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country)
+                        Write-Info "OpenCode service restarted on the new route; resend your last prompt in the same session"
+                        $handled = $true
+                    } else {
+                        Write-Timeline "rotation.hunt_failed" ([ordered]@{ run = $eventRun; provider = "proxy" })
+                        Write-Warn2 "no usable route yet, still watching"
+                    }
+                }
+                # Older lines already queued in this same batch belong to the
+                # exit we just left. Drop them and wait for fresh refusals on
+                # the new route instead of hopping through several exits.
+                break
             } else {
                 Write-Warn2 ("rate limit at " + $when + "   " + $label + $reasonText + "  run=" + $event.run)
                 Write-Info "that is a throttle, not the daily bucket: wait and retry"
             }
         }
         if ($rotateSeen -gt 0 -and -not $auto -and -not $handled) {
-            Write-Info "next: opencode-unlimited hunt"
-            Write-Info "or let the watcher drive: opencode-unlimited watch -follow -auto"
+            Write-Info "next: opencode-unlimited vpn next   (Arman VPN)"
+            Write-Info "or  : opencode-unlimited hunt       (proxy pool)"
+            Write-Info "auto: opencode-unlimited watch -follow -auto"
         }
-        if (-not $follow) { return }
+        if (-not $follow) {
+            Write-Timeline "watch.done" ([ordered]@{ rotateSeen = $rotateSeen; handled = $handled })
+            return
+        }
         Start-Sleep -Seconds 2
     }
 }
@@ -1529,6 +2559,7 @@ function Cmd-Identity {
         return
     }
     Write-Info ("device id  : " + $data.deviceId)
+    if ($data.projectId) { Write-Info ("project id : " + $data.projectId) }
     Write-Info ("fingerprint: " + $data.fingerprint)
     Write-Info ("generation : " + $data.generation)
     Write-Info ("state      : " + $data.stateFile)
@@ -1941,15 +2972,29 @@ function Cmd-Status {
     Write-Info ("config     : " + $(if (Test-PluginRegistered) { $script:PluginEntry + " listed" } else { "not listed, so opencode never loads it" }))
     $live = Test-PluginLive
     if ($live) {
-        Write-Info ("loaded     : opencode " + $live.version + ", hooks " + (@($live.hooks) -join ", ") + ", at " + $live.at)
+        Write-Info ("loaded     : plugin " + $live.version + " in opencode " + $live.appVersion + ", hooks " + (@($live.hooks) -join ", ") + ", at " + $live.at)
     }
     Write-Step ""
     Write-Step "automation"
     $watchPid = Get-WatcherPid
     $watchLive = $watchPid -gt 0 -and (Get-Process -Id $watchPid -ErrorAction SilentlyContinue)
     Write-Info ("mode       : " + $(if ($cfg.autoMode) { "on" } else { "off" }))
+    $providerLabel = switch ([string]$cfg.egressProvider) {
+        "arman" { "Arman VPN (TUN, ping-ordered)" }
+        "proxy" { "proxy pool" }
+        default { "auto (Arman when installed, otherwise pool)" }
+    }
+    Write-Info ("provider   : " + $providerLabel)
     Write-Info ("watcher    : " + $(if ($watchLive) { "running (pid " + $watchPid + ")" } else { "stopped" }))
     Write-Info ("autostart  : " + (Get-AutoStartState))
+    $arman = Get-ArmanStatus
+    if ($arman) {
+        $tunOn = ($arman.tun -and [string]$arman.tun.state -eq "on") -or ([string]$arman.system_proxy -eq "tun")
+        $armanExit = if ($arman.exit -and $arman.exit.ipv4) { "  exit " + [string]$arman.exit.ipv4 } else { "" }
+        Write-Info ("Arman VPN  : " + [string]$arman.state.phase + ", " + [string]$arman.selection + " " + [string]$arman.selection_name + $armanExit + ", tun " + $(if ($tunOn) { "on" } else { "off" }))
+    } else {
+        Write-Info "Arman VPN  : not reachable (client closed?)"
+    }
     $health = Get-ProxyHealthReport $cfg
     if ($health) {
         Write-Info ("pool health: " + $health.usable + " usable, " + $health.held + " parked of " + $health.total)
@@ -1964,7 +3009,8 @@ function Cmd-Status {
     if ($trace.Warp) { $ipText = $ipText + "  warp=" + $trace.Warp }
     Write-Info ("egress ip  : " + $ipText)
     Write-Info ("ipMode     : " + $cfg.ipMode)
-    Write-Info ("upstream   : " + $(if ($cfg.proxy) { $cfg.proxy } else { "none (manual)" }))
+    $upstreamLabel = if ($cfg.proxy) { $cfg.proxy } elseif (Test-ArmanTunActive) { "none (Arman TUN)" } else { "none (manual)" }
+    Write-Info ("upstream   : " + $upstreamLabel)
     if ($cfg.proxyListUrl) { Write-Info ("list url   : " + $cfg.proxyListUrl) }
     $bridgePid = Get-BridgePid
     if ($bridgePid -gt 0 -and (Get-Process -Id $bridgePid -ErrorAction SilentlyContinue)) {
@@ -1994,17 +3040,174 @@ function Cmd-Status {
     Write-Info "details     : opencode-unlimited usage"
 }
 
+function Get-WatcherProcesses {
+    $entry = Join-Path $script:ScriptDir "opencode-unlimited.ps1"
+    $pattern = '(?i)-File\s+"?' + [regex]::Escape($entry) + '"?\s+watch\b[^"\r\n]*(?:-follow|--follow|-f)\b[^"\r\n]*(?:-auto|--auto)\b'
+    try {
+        return @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop | Where-Object {
+            $_.CommandLine -and ($_.CommandLine -match $pattern)
+        })
+    } catch {
+        return @()
+    }
+}
+
 function Get-WatcherPid {
+    $procs = @(Get-WatcherProcesses)
+    if ($procs.Count -eq 0) { return 0 }
     $raw = Read-TextFile $script:WatchPidFile
-    if (-not $raw) { return 0 }
-    $first = ($raw.Trim() -split "\s+")[0]
-    if ($first -match "^\d+$") { return [int]$first }
-    return 0
+    if ($raw) {
+        $first = ($raw.Trim() -split "\s+")[0]
+        if ($first -match "^\d+$") {
+            foreach ($proc in $procs) {
+                if ([int]$proc.ProcessId -eq [int]$first) { return [int]$first }
+            }
+        }
+    }
+    return [int]$procs[0].ProcessId
+}
+
+function Get-OpenCodeProcessSnapshot {
+    $items = @()
+    try {
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'opencode%'" -ErrorAction SilentlyContinue)
+        foreach ($proc in $procs) {
+            $name = [string]$proc.Name
+            $cmd = if ($proc.CommandLine) { [string]$proc.CommandLine } else { "" }
+            $role = if ($name -match "desktop") { "desktop" }
+                    elseif ($cmd -match "serve\s+--service") { "service" }
+                    elseif ($cmd -match "\bserve\b") { "server" }
+                    else { "cli" }
+            if ($role -eq "cli") { continue }
+            $started = ""
+            if ($proc.CreationDate) {
+                try { $started = ([DateTime]$proc.CreationDate).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ") } catch { $started = "" }
+            }
+            $items += [pscustomobject][ordered]@{
+                pid = [int]$proc.ProcessId
+                name = $name
+                role = $role
+                parentPid = [int]$proc.ParentProcessId
+                startedAt = $started
+            }
+        }
+    } catch { }
+    return @($items | Sort-Object role, pid)
+}
+
+function Get-ArmanMonitorSnapshot {
+    $status = Get-ArmanStatus
+    if (-not $status) {
+        return [pscustomobject][ordered]@{ reachable = $false }
+    }
+    return [pscustomobject][ordered]@{
+        reachable = $true
+        phase = if ($status.state -and $status.state.phase) { [string]$status.state.phase } else { "" }
+        tun = if ($status.tun -and $status.tun.state) { [string]$status.tun.state } else { "" }
+        systemProxy = if ($status.system_proxy) { [string]$status.system_proxy } else { "" }
+        selection = if ($status.selection) { [string]$status.selection } else { "" }
+        name = if ($status.selection_name) { [string]$status.selection_name } else { "" }
+        exitV4 = if ($status.exit -and $status.exit.ipv4) { [string]$status.exit.ipv4 } else { "" }
+        exitV6 = if ($status.exit -and $status.exit.ipv6) { [string]$status.exit.ipv6 } else { "" }
+    }
+}
+
+function Get-MonitorKey($Value) {
+    return (ConvertTo-Json -InputObject $Value -Depth 7 -Compress)
+}
+
+function New-TimelineMonitorState {
+    return @{
+        Ready      = $false
+        ProcKey    = ""
+        Procs      = @()
+        ArmanKey   = ""
+        Arman      = $null
+        ServiceKey = ""
+        Service    = $null
+    }
+}
+
+function Update-TimelineMonitor($Monitor) {
+    if (-not $Monitor) { return }
+    $procs = @(Get-OpenCodeProcessSnapshot)
+    $procKey = Get-MonitorKey @($procs)
+    $arman = Get-ArmanMonitorSnapshot
+    $armanKey = Get-MonitorKey $arman
+    if (-not $Monitor.Ready) {
+        $runtime = $null
+        if (@($procs | Where-Object { $_.role -eq "service" -or $_.role -eq "server" }).Count -gt 0) {
+            $runtime = Get-OpenCodeServiceRuntime
+        }
+        Write-Timeline "monitor.start" ([ordered]@{
+            processes = @($procs)
+            service = $runtime
+            arman = $arman
+        })
+        $Monitor.ProcKey = $procKey
+        $Monitor.Procs = @($procs)
+        $Monitor.ServiceKey = if ($runtime) { Get-MonitorKey $runtime } else { "" }
+        $Monitor.Service = $runtime
+        $Monitor.ArmanKey = $armanKey
+        $Monitor.Arman = $arman
+        $Monitor.Ready = $true
+        return
+    }
+    if ($procKey -ne $Monitor.ProcKey) {
+        $old = @($Monitor.Procs)
+        $new = @($procs)
+        $added = @($new | Where-Object {
+            $p = $_
+            -not ($old | Where-Object { $_.role -eq $p.role -and [int]$_.pid -eq [int]$p.pid })
+        })
+        $removed = @($old | Where-Object {
+            $p = $_
+            -not ($new | Where-Object { $_.role -eq $p.role -and [int]$_.pid -eq [int]$p.pid })
+        })
+        Write-Timeline "opencode.process" ([ordered]@{
+            added = @($added)
+            removed = @($removed)
+            running = @($new)
+        })
+        $serviceNow = @($new | Where-Object { $_.role -eq "service" -or $_.role -eq "server" })
+        if ($serviceNow.Count -gt 0) {
+            $runtime = Get-OpenCodeServiceRuntime
+            $runtimeKey = if ($runtime) { Get-MonitorKey $runtime } else { "" }
+            if ($runtimeKey -ne $Monitor.ServiceKey) {
+                Write-Timeline "opencode.service" ([ordered]@{
+                    previous = $Monitor.Service
+                    current = $runtime
+                    processes = @($serviceNow)
+                })
+                $Monitor.ServiceKey = $runtimeKey
+                $Monitor.Service = $runtime
+            }
+        } elseif ($Monitor.Service) {
+            Write-Timeline "opencode.service" ([ordered]@{
+                previous = $Monitor.Service
+                current = $null
+                processes = @()
+            })
+            $Monitor.ServiceKey = ""
+            $Monitor.Service = $null
+        }
+        $Monitor.ProcKey = $procKey
+        $Monitor.Procs = @($new)
+    }
+    if ($armanKey -ne $Monitor.ArmanKey) {
+        Write-Timeline "arman.status" ([ordered]@{
+            previous = $Monitor.Arman
+            current = $arman
+        })
+        $Monitor.ArmanKey = $armanKey
+        $Monitor.Arman = $arman
+    }
 }
 
 function Start-WatcherDaemon {
     $watchPid = Get-WatcherPid
-    if ($watchPid -gt 0 -and (Get-Process -Id $watchPid -ErrorAction SilentlyContinue)) {
+    if ($watchPid -gt 0) {
+        Write-Timeline "watcher.already_running" ([ordered]@{ pid = $watchPid })
         Write-Info ("watcher already running (pid " + $watchPid + ")")
         return $true
     }
@@ -2014,58 +3217,90 @@ function Start-WatcherDaemon {
         return $false
     }
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $entry, "watch", "-follow", "-auto")
+    $logHelper = Join-Path $script:Root "lib\log-watch.js"
+    if (Test-Path $logHelper) { Invoke-NodeHelper $logHelper @("reset") | Out-Null }
     $errFile = $script:WatchLogFile + ".err"
+    try {
+        if ((Test-Path $script:WatchLogFile) -and ((Get-Item $script:WatchLogFile).Length -gt 0)) {
+            Move-Item $script:WatchLogFile ($script:WatchLogFile + ".prev") -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $errFile) { Remove-Item $errFile -Force -ErrorAction SilentlyContinue }
+    } catch { }
     try {
         $proc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -WindowStyle Hidden -PassThru -RedirectStandardOutput $script:WatchLogFile -RedirectStandardError $errFile
     } catch {
+        Write-Timeline "watcher.start_failed" ([ordered]@{ reason = [string]$_.Exception.Message })
         Write-Warn2 ("watcher could not start: " + $_.Exception.Message)
         return $false
     }
     Start-Sleep -Milliseconds 900
     if (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue) {
         Write-TextFile $script:WatchPidFile ([string]$proc.Id)
+        Write-Timeline "watcher.start" ([ordered]@{ pid = [int]$proc.Id; log = $script:WatchLogFile })
         Write-Ok ("watcher running (pid " + $proc.Id + "), log " + $script:WatchLogFile)
         return $true
     }
+    Write-Timeline "watcher.start_failed" ([ordered]@{ reason = "exited"; log = $errFile })
     Write-Warn2 ("watcher exited at once, read " + $errFile)
     return $false
 }
 
 function Stop-WatcherDaemon {
-    $watchPid = Get-WatcherPid
-    if ($watchPid -gt 0) {
-        $proc = Get-Process -Id $watchPid -ErrorAction SilentlyContinue
-        if ($proc) {
-            Stop-Process -Id $watchPid -Force -ErrorAction SilentlyContinue
-            Write-Ok "watcher stopped"
-        }
+    $procs = @(Get-WatcherProcesses)
+    $stopped = 0
+    foreach ($proc in $procs) {
+        Stop-Process -Id ([int]$proc.ProcessId) -Force -ErrorAction SilentlyContinue
+        $stopped += 1
+    }
+    if ($stopped -gt 0) {
+        $stoppedIds = @($procs | ForEach-Object { [int]$_.ProcessId })
+        Write-Timeline "watcher.stop" ([ordered]@{ pids = @($stoppedIds) })
+        Start-Sleep -Milliseconds 250
+        Write-Ok ("watcher stopped (pid " + (($procs | ForEach-Object { [string]$_.ProcessId }) -join ", ") + ")")
     }
     Remove-Item $script:WatchPidFile -Force -ErrorAction SilentlyContinue
 }
 
 function Get-AutoStartState {
-    $result = Invoke-Native "schtasks.exe" @("/Query", "/TN", $script:AutoTaskName)
-    if ($result.Code -eq 0 -and $result.Text -notmatch "ERROR:") { return "installed" }
+    if (Test-Path $script:AutoStartFile) { return "installed (Startup)" }
+    $legacy = Invoke-Native "schtasks.exe" @("/Query", "/TN", $script:AutoTaskName)
+    if ($legacy.Code -eq 0 -and $legacy.Text -notmatch "ERROR:") { return "installed (Task Scheduler, legacy)" }
     return "absent"
 }
 
 function Install-AutoStart {
     $entry = Join-Path $script:ScriptDir "opencode-unlimited.ps1"
     if (-not (Test-Path $entry)) { return $false }
-    $task = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$entry`" watch -follow -auto"
-    $result = Invoke-Native "schtasks.exe" @("/Create", "/F", "/SC", "ONLOGON", "/TN", $script:AutoTaskName, "/TR", $task)
-    if ($result.Code -eq 0) {
-        Write-Ok ("autostart task: " + $script:AutoTaskName + " at logon")
-        return $true
+    $legacy = Invoke-Native "schtasks.exe" @("/Query", "/TN", $script:AutoTaskName)
+    if ($legacy.Code -eq 0 -and $legacy.Text -notmatch "ERROR:") {
+        Invoke-Native "schtasks.exe" @("/Delete", "/F", "/TN", $script:AutoTaskName) | Out-Null
     }
-    Write-Warn2 "autostart task was not created"
-    if ($result.Text) { Write-Info $result.Text.Trim() }
-    return $false
+    $vbsPath = $entry.Replace('"', '""')
+    $vbs = @(
+        'Set sh = CreateObject("WScript.Shell")'
+        'cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""' + $vbsPath + '"" vpn on"'
+        'sh.Run cmd, 0, False'
+    ) -join "`r`n"
+    try {
+        Write-TextFile $script:AutoStartFile ($vbs + "`r`n")
+    } catch {
+        Write-Warn2 ("autostart launcher not written: " + $_.Exception.Message)
+        return $false
+    }
+    Write-Ok ("autostart installed: " + $script:AutoStartFile)
+    return $true
 }
 
 function Remove-AutoStart {
-    $result = Invoke-Native "schtasks.exe" @("/Delete", "/F", "/TN", $script:AutoTaskName)
-    if ($result.Code -eq 0) { Write-Ok "autostart task removed" }
+    if (Test-Path $script:AutoStartFile) {
+        Remove-Item $script:AutoStartFile -Force -ErrorAction SilentlyContinue
+        Write-Ok ("autostart removed: " + $script:AutoStartFile)
+    }
+    $legacy = Invoke-Native "schtasks.exe" @("/Query", "/TN", $script:AutoTaskName)
+    if ($legacy.Code -eq 0 -and $legacy.Text -notmatch "ERROR:") {
+        $del = Invoke-Native "schtasks.exe" @("/Delete", "/F", "/TN", $script:AutoTaskName)
+        if ($del.Code -eq 0) { Write-Ok "legacy autostart task removed" }
+    }
 }
 
 function Select-FreeModel($cfg) {
@@ -2083,7 +3318,7 @@ function Select-FreeModel($cfg) {
     return $pick
 }
 
-function Invoke-AutoSetup($cfg, [switch]$KeepId, [switch]$NoReid, [switch]$NoProbe, [switch]$NoStart, [switch]$KeepRoute) {
+function Invoke-AutoSetup($cfg, [switch]$KeepId, [switch]$NoReid, [switch]$NoProbe, [switch]$NoStart, [switch]$KeepRoute, [switch]$ForceProxy) {
     $total = 7
     $node = Get-Command node -ErrorAction SilentlyContinue
     if (-not $node) {
@@ -2123,55 +3358,122 @@ function Invoke-AutoSetup($cfg, [switch]$KeepId, [switch]$NoReid, [switch]$NoPro
     $model = Select-FreeModel $cfg
     Write-Ok ("free model: " + $model)
 
-    Write-Step ""
-    Write-Step ("[4/" + $total + "] proxy pool")
-    $pool = @(Get-ProxyPool $cfg)
-    if ($pool.Count -eq 0) {
-        Write-Info "pool is empty, pulling a public list"
-        Update-ProxyList $cfg | Out-Null
-        $pool = @(Get-ProxyPool $cfg)
-    }
-    if ($pool.Count -gt 0) {
-        $report = Get-ProxyHealthReport $cfg
-        $tail = ""
-        if ($report) { $tail = ", " + $report.usable + " usable, " + $report.held + " parked" }
-        Write-Ok ([string]$pool.Count + " candidates" + $tail)
-    } else {
-        Write-Warn2 "no proxy list came back, the machine keeps its own route"
+    $useArman = $false
+    if (-not $ForceProxy) {
+        if ([string]$cfg.egressProvider -eq "arman" -or (Test-ArmanInstalled) -or (Test-ArmanTunActive)) { $useArman = $true }
     }
 
-    Write-Step ""
-    Write-Step ("[5/" + $total + "] egress route")
     if ($KeepRoute) {
+        Write-Step ""
+        Write-Step ("[4/" + $total + "] egress provider")
+        Write-Info "route left alone (-KeepRoute); proxy pool and Arman power are not touched"
+        Write-Step ""
+        Write-Step ("[5/" + $total + "] egress route")
         $trace = Get-EgressTrace $cfg.proxy -Force
         if ($trace.Ip) { Write-Info ("left alone, egress " + $trace.Ip + " " + $trace.Country) }
         else { Write-Warn2 "route unknown" }
-    } elseif ($pool.Count -eq 0) {
-        Write-Info "no pool to rotate through, nothing to change"
-    } else {
-        $tries = [int]$cfg.autoTries
-        $minutes = [int]$cfg.autoMinutes
-        if ($tries -le 0) { $tries = 12 }
-        if ($minutes -le 0) { $minutes = 8 }
-        Write-Info ("hunting: " + $tries + " tries, " + $minutes + " minute cap" + $(if ($NoProbe) { ", probe off" } else { ", each route probed" }))
-        $trace = Invoke-Hunt $cfg $tries $minutes "" "" -NoProbe:$NoProbe
-        if ($trace) {
-            Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country + "  [" + $trace.Ms + " ms]")
-        } else {
-            Write-Warn2 "nothing in the pool worked, rolling back to direct"
+        if (Test-ArmanTunActive) { $cfg.egressProvider = "arman" }
+        elseif ($cfg.proxy) { $cfg.egressProvider = "proxy" }
+        Save-Config $cfg
+    } elseif ($useArman) {
+        Write-Step ""
+        Write-Step ("[4/" + $total + "] Arman VPN")
+        Write-Ok "Arman VPN selected; proxy pool and proxy hunting are skipped"
+        $arman = Enable-ArmanTun -StartWaitSec 45 -PowerWaitSec 45
+        if (-not $arman) {
+            if (Get-ArmanStatus) {
+                Write-Bad "Arman VPN did not reach the running TUN state"
+                Write-Info "set Arman system proxy mode to tun once, then rerun: opencode-unlimited on"
+            } else {
+                Write-Bad "Arman VPN client did not answer on 127.0.0.1:10820"
+                Write-Info "open Arman VPN once, or force the legacy pool with: opencode-unlimited on -Proxy"
+            }
+            return $false
+        }
+        $armanCode = [string]$arman.selection
+        $armanName = [string]$arman.selection_name
+        $armanExit = if ($arman.exit -and $arman.exit.ipv4) { [string]$arman.exit.ipv4 } elseif ($arman.exit -and $arman.exit.ipv6) { [string]$arman.exit.ipv6 } else { "exit pending" }
+        Write-Ok ("Arman TUN on: " + $armanCode + " " + $armanName + "  " + $armanExit)
+
+        Write-Step ""
+        Write-Step ("[5/" + $total + "] egress route")
+        $hadProxy = [bool]$cfg.proxy
+        $hadServiceProxy = Test-ServiceProxyEnv
+        if ($hadProxy -or $hadServiceProxy) {
             $cfg.proxy = ""
             $cfg.ipMode = "manual"
             Save-Config $cfg
-            Apply-Proxy $cfg | Out-Null
-            Restart-Service
+            Stop-Bridge
+            Clear-ServiceProxyEnv | Out-Null
+            Write-Ok "opencode proxy route removed; Arman TUN carries the traffic"
+        } else {
+            Write-Info "opencode service proxy is already clear; Arman TUN carries the traffic"
         }
+        $cfg.egressProvider = "arman"
+        Save-Config $cfg
+        $refresh = Restart-Service
+        if ($refresh) { Write-Ok "opencode service refreshed on the Arman exit" }
+        else { Write-Warn2 "opencode service did not confirm a fresh process" }
+        $trace = $null
+        for ($try = 0; $try -lt 3; $try++) {
+            $trace = Get-EgressTrace "" -Force -TimeoutSec 8
+            if ($trace -and $trace.Ip) { break }
+            Start-Sleep -Milliseconds 700
+        }
+        if ($trace -and $trace.Ip) {
+            Write-Ok ("route live: " + $trace.Ip + $(if ($trace.Country) { " " + $trace.Country } else { "" }))
+        } else {
+            Write-Warn2 "Arman TUN is on, the trace probe has not answered yet"
+        }
+    } else {
+        Write-Step ""
+        Write-Step ("[4/" + $total + "] proxy pool")
+        $pool = @(Get-ProxyPool $cfg)
+        if ($pool.Count -eq 0) {
+            Write-Info "pool is empty, pulling a public list"
+            Update-ProxyList $cfg | Out-Null
+            $pool = @(Get-ProxyPool $cfg)
+        }
+        if ($pool.Count -gt 0) {
+            $report = Get-ProxyHealthReport $cfg
+            $tail = ""
+            if ($report) { $tail = ", " + $report.usable + " usable, " + $report.held + " parked" }
+            Write-Ok ([string]$pool.Count + " candidates" + $tail)
+        } else {
+            Write-Warn2 "no proxy list came back, the machine keeps its own route"
+        }
+
+        Write-Step ""
+        Write-Step ("[5/" + $total + "] egress route")
+        if ($pool.Count -eq 0) {
+            Write-Info "no pool to rotate through, nothing to change"
+        } else {
+            $tries = [int]$cfg.autoTries
+            $minutes = [int]$cfg.autoMinutes
+            if ($tries -le 0) { $tries = 12 }
+            if ($minutes -le 0) { $minutes = 8 }
+            Write-Info ("hunting: " + $tries + " tries, " + $minutes + " minute cap" + $(if ($NoProbe) { ", probe off" } else { ", each route probed" }))
+            $trace = Invoke-Hunt $cfg $tries $minutes "" "" -NoProbe:$NoProbe
+            if ($trace) {
+                Write-Ok ("route live: " + $trace.Ip + " " + $trace.Country + "  [" + $trace.Ms + " ms]")
+            } else {
+                Write-Warn2 "nothing in the pool worked, rolling back to direct"
+                $cfg.proxy = ""
+                $cfg.ipMode = "manual"
+                Save-Config $cfg
+                Apply-Proxy $cfg | Out-Null
+                Restart-Service
+            }
+        }
+        $cfg.egressProvider = "proxy"
+        Save-Config $cfg
     }
 
     Write-Step ""
     Write-Step ("[6/" + $total + "] sessions")
     $here = (Get-Location).Path
-    Write-Info "clearing stored free-limit errors in every session, not just this folder"
-    Remove-StuckErrors
+    Write-Info "checking sessions for stored free-limit rows written by this OpenCode version"
+    Remove-StuckErrors | Out-Null
     if ($NoReid -or -not $cfg.reidOnAuto) {
         Write-Info "reid skipped"
     } elseif (-not (Test-NodeSqlite)) {
@@ -2196,8 +3498,9 @@ function Invoke-AutoSetup($cfg, [switch]$KeepId, [switch]$NoReid, [switch]$NoPro
     } else {
         $cfg.autoMode = $true
         Save-Config $cfg
+        Stop-WatcherDaemon
         Start-WatcherDaemon | Out-Null
-        if (Install-AutoStart) { $cfg.autoStart = $true }
+        $cfg.autoStart = [bool](Install-AutoStart)
         Save-Config $cfg
     }
     return $true
@@ -2206,7 +3509,7 @@ function Invoke-AutoSetup($cfg, [switch]$KeepId, [switch]$NoReid, [switch]$NoPro
 function Cmd-On {
     $cfg = Get-Config
     Write-Step "==> opencode-unlimited on"
-    Write-Info "one pass: identity, model, pool, verified route, sessions, watcher"
+    Write-Info "one pass: identity, model, Arman or pool, verified route, sessions, watcher, autostart"
     Write-Info "after that the watcher keeps it moving by itself"
     Write-Step ""
     $ok = Invoke-AutoSetup $cfg `
@@ -2214,7 +3517,8 @@ function Cmd-On {
         -NoReid:($Rest -contains "-NoReid" -or $Rest -contains "--no-reid") `
         -NoProbe:($Rest -contains "-NoProbe" -or $Rest -contains "--no-probe") `
         -NoStart:($Rest -contains "-NoStart" -or $Rest -contains "--no-start") `
-        -KeepRoute:($Rest -contains "-KeepRoute" -or $Rest -contains "--keep-route")
+        -KeepRoute:($Rest -contains "-KeepRoute" -or $Rest -contains "--keep-route") `
+        -ForceProxy:($Rest -contains "-Proxy" -or $Rest -contains "--proxy")
     Write-Step ""
     if (-not $ok) {
         Write-Bad "setup stopped early, see the notes above"
@@ -2235,17 +3539,26 @@ function Cmd-Off {
     Stop-WatcherDaemon
     Remove-AutoStart
     Stop-Bridge
+    $hadProxy = [bool]$cfg.proxy -or (Test-ServiceProxyEnv)
     $cfg.autoMode = $false
     $cfg.autoStart = $false
     $cfg.proxy = ""
     $cfg.ipMode = "manual"
     Save-Config $cfg
-    Set-PluginEnabled $false
-    Apply-Proxy $cfg | Out-Null
-    Restart-Service
+    if ($hadProxy) {
+        Clear-ServiceProxyEnv | Out-Null
+        Restart-Service
+    }
     Write-Step ""
-    Write-Ok "watcher stopped, autostart gone, egress direct again"
-    Write-Info "sessions, messages and the identity file were not touched"
+    if (Test-ArmanTunActive) {
+        Write-Ok "watcher stopped, autostart removed, opencode proxy cleared"
+        Write-Info "Arman TUN is still on; turn the proxy off in Arman for direct egress"
+    } else {
+        Write-Ok "watcher stopped, autostart removed, egress direct again"
+    }
+    Write-Info "shield plugin left as it is (disable it with: opencode-unlimited plugin off)"
+    Write-Info "sessions, messages, Arman VPN and the identity file were not touched"
+    Write-Timeline "off.done" ([ordered]@{ armanTun = [bool](Test-ArmanTunActive); proxyWasSet = [bool]$hadProxy })
 }
 
 function Show-ProxyPool($cfg) {
@@ -2333,11 +3646,18 @@ function Cmd-Plugin {
             Write-Ok "plugin unlisted from opencode config and parked on disk"
         }
         "verify" {
-            Restart-Service
-            Start-Sleep -Milliseconds 1500
-            $live = Test-PluginLive
-            if ($live) { Write-Ok ("loaded, hooks " + (@($live.hooks) -join ", ")) }
-            else { Write-Warn2 "not reported by the server yet, open the app once and check again" }
+            $startedAt = [DateTime]::UtcNow
+            $info = Get-OpenCodeInfo
+            if ($info.exe -and $info.running) {
+                try { & $info.exe reload 2>$null | Out-Null } catch { }
+            }
+            $live = Wait-PluginLive 4 $startedAt
+            if (-not $live) {
+                Restart-Service
+                $live = Wait-PluginLive 15 $startedAt
+            }
+            if ($live) { Write-Ok ("loaded plugin " + $live.version + " in opencode " + $live.appVersion + ", hooks " + (@($live.hooks) -join ", ")) }
+            else { Write-Warn2 "not loaded yet; check: opencode-unlimited plugin status" }
         }
         default {
             Write-Step "==> shield plugin"
@@ -2346,10 +3666,38 @@ function Cmd-Plugin {
             Write-Info ("config : " + $(if (Test-PluginRegistered) { $script:PluginEntry + " listed" } else { "not listed" }))
             $live = Test-PluginLive
             if ($live) {
-                Write-Ok ("live   : opencode " + $live.version + ", hooks " + (@($live.hooks) -join ", "))
-                Write-Info "it stamps the virtual project id and session affinity on every model request"
+                Write-Ok ("live   : plugin " + $live.version + " in opencode " + $live.appVersion + ", hooks " + (@($live.hooks) -join ", "))
+                if ($live.projectId) { Write-Info ("project id : " + $live.projectId + $(if ($live.identity -and $live.identity.source) { "  (" + $live.identity.source + ")" } else { "" })) }
+                if ($live.affinity) {
+                    $saltState = if ($live.affinity.salt -eq "set") { "set, " + $live.affinity.saltSource } else { "missing" }
+                    Write-Info ("affinity   : " + $(if ($live.affinity.enabled) { "on" } else { "off" }) + " (salt " + $saltState + ", overrides " + $live.affinity.overrides + ")")
+                }
+                if ($live.stats) {
+                    Write-Info ("requests   : model " + $live.stats.modelRequests + ", http " + $live.stats.httpRequests + ", errors " + $live.stats.errors)
+                    if ($live.stats.projectStamped -gt 0 -or $live.stats.affinityStamped -gt 0) {
+                        Write-Info ("stamped    : project " + $live.stats.projectStamped + ", affinity " + $live.stats.affinityStamped)
+                    }
+                    if ($live.stats.lastAt) { Write-Info ("last seen  : " + $live.stats.lastAt + $(if ($live.stats.lastError) { "  error: " + $live.stats.lastError } else { "" })) }
+                }
+                Write-Info ("seen       : " + $live.at)
+                if ([string]$live.stamp -eq "all") {
+                    Write-Info "mode       : stamping the virtual project id and session affinity on outgoing requests"
+                } else {
+                    Write-Info "mode       : passive, native request headers are untouched (keeps the gateway free-limit behavior clean)"
+                    Write-Info "opt-in     : set OPENCODE_UNLIMITED_SHIELD_STAMP=1 to stamp virtual headers"
+                }
             } else {
-                Write-Info "live   : not reported yet"
+                $marker = Get-Json $script:PluginMarker
+                if ($marker -and $marker.plugin -eq "unlimited-shield") {
+                    Write-Info ("last   : unloaded at " + $marker.at + $(if ($marker.projectId) { ", project " + $marker.projectId } else { "" }))
+                } else {
+                    Write-Info "live   : not reported yet"
+                }
+                if (Test-Path $script:PluginFile) {
+                    Write-Info "server has not loaded it, run: opencode-unlimited plugin verify"
+                } elseif (Test-Path ($script:PluginFile + ".off")) {
+                    Write-Info "plugin is parked; run plugin install or opencode-unlimited on"
+                }
             }
         }
     }
@@ -2363,6 +3711,7 @@ function Cmd-Proxy {
             Stop-Bridge
             $cfg.proxy = ""
             $cfg.ipMode = "manual"
+            $cfg.egressProvider = "auto"
             Save-Config $cfg
             Apply-Proxy $cfg
             Restart-Service
@@ -2370,8 +3719,11 @@ function Cmd-Proxy {
         }
         "next" {
             $trace = Invoke-EgressRotation $cfg ""
-            Save-Config $cfg
-            if ($trace) { Write-Ok ("egress: " + $trace.Ip + " " + $trace.Country) }
+            if ($trace) {
+                $cfg.egressProvider = "proxy"
+                Save-Config $cfg
+                Write-Ok ("egress: " + $trace.Ip + " " + $trace.Country)
+            }
             else { Write-Warn2 "no new route, see the notes above" }
         }
         "pool" {
@@ -2453,9 +3805,11 @@ function Cmd-Proxy {
             }
             $cfg.proxy = $url
             $cfg.ipMode = "proxy"
+            $cfg.egressProvider = "proxy"
             if (-not (Apply-Proxy $cfg)) {
                 $cfg.proxy = ""
                 $cfg.ipMode = "manual"
+                $cfg.egressProvider = "auto"
                 Save-Config $cfg
                 Write-Info "state left on manual, nothing was restarted"
                 return
@@ -2496,6 +3850,7 @@ function Cmd-Warp {
             & $warp connect 2>$null | Out-Null
             $cfg.proxy = "socks5://127.0.0.1:40000"
             $cfg.ipMode = "warp"
+            $cfg.egressProvider = "proxy"
             Save-Config $cfg
             Apply-Proxy $cfg
             Restart-Service
@@ -2506,6 +3861,7 @@ function Cmd-Warp {
             Stop-Bridge
             $cfg.proxy = ""
             $cfg.ipMode = "manual"
+            $cfg.egressProvider = "auto"
             Save-Config $cfg
             Apply-Proxy $cfg
             Restart-Service
@@ -2598,12 +3954,17 @@ function Cmd-Doctor {
     Write-Info ("gateway    : " + $ocInfo.gateway)
     Write-Info ("database   : " + $(if ($ocInfo.dbPath) { $ocInfo.dbPath } else { "not found" }))
     Write-Info ("session t. : " + $(if ($ocInfo.sessionTable) { $ocInfo.sessionTable } else { "unknown" }))
-    $pluginApi = & $ocInfo.exe api get /api/plugin 2>$null | Out-String
-    if ($pluginApi -match '"id":"unlimited-shield"') {
-        if ($pluginApi -match '"id":"unlimited-shield".{0,200}?"status":"active"') { Write-Ok "plugin     : loaded and active" } else { Write-Warn2 "plugin     : loaded but not active" }
+    $livePlugin = Test-PluginLive
+    if ($livePlugin) { Write-Ok ("plugin     : loaded " + $livePlugin.version + " (" + $livePlugin.stamp + ")") }
+    else { Write-Warn2 ("plugin     : " + (Get-PluginState)) }
+    $arman = Get-ArmanStatus
+    if ($arman) {
+        $tunOn = ($arman.tun -and [string]$arman.tun.state -eq "on") -or ([string]$arman.system_proxy -eq "tun")
+        Write-Ok ("Arman VPN  : " + [string]$arman.selection + " " + [string]$arman.selection_name + ", tun " + $(if ($tunOn) { "on" } else { "off" }))
     } else {
-        Write-Warn2 "plugin     : not loaded (optional, it does not change the quota)"
+        Write-Info "Arman VPN  : not running (optional)"
     }
+    Write-Info ("autostart  : " + (Get-AutoStartState))
     $vid = Get-VirtualIdentity
     if ($vid -and $vid.exists) { Write-Ok ("identity   : " + $vid.deviceId) } else { Write-Warn2 "identity   : missing, run: opencode-unlimited identity rotate" }
     $cfg = Get-Config
@@ -2688,6 +4049,9 @@ function Cmd-Help {
     Write-Info "usage                free check of the meter and the reset clock"
     Write-Info "watch [-follow]      read the opencode log, zero messages spent"
     Write-Info "watch -follow -auto  rotate the moment a limit line lands"
+    Write-Info "timeline [-Tail N]   forensic timeline: limit, VPN, script and service events"
+    Write-Info "timeline -Path       show the JSONL timeline file paths"
+    Write-Info "timeline -Clear      delete the timeline logs"
     Write-Info "hunt                 rotate until the probe says the route is open"
     Write-Info "hunt -Country XX -Prefix a.b.c.   steer the search"
     Write-Info "hunt -NoProbe        rotate without spending a probe message"
@@ -2706,6 +4070,10 @@ function Cmd-Help {
     Write-Info "version              tool version plus the detected opencode version"
     Write-Info "on | off             full auto: identity, pool, route, watcher, autostart"
     Write-Info "on -KeepId -NoProbe  keep the identity, skip the probe message"
+    Write-Info "vpn [status]         Arman VPN state, exit ip, ping order, next pick"
+    Write-Info "vpn list [-Ping]     Arman locations fastest first (-Ping re-measures)"
+    Write-Info "vpn next [-Ping]     switch Arman exit, then restart the OpenCode service"
+    Write-Info "vpn on | auto        Arman TUN + shield plugin + watcher, rotate on limit"
     Write-Info "proxy set <url>      route opencode through socks5:// or http://"
     Write-Info "proxy off            drop the upstream, direct egress"
     Write-Info "proxy status         show the current upstream and the pool"
@@ -2723,31 +4091,60 @@ function Cmd-Help {
     Write-Info "uninstall            remove plugin, slash commands, state"
 }
 
-switch ($Command.ToLowerInvariant()) {
-    "install" { Cmd-Install }
-    "reset" { Cmd-Reset }
-    "clear" { Cmd-Clear }
-    "verify" { Cmd-Verify }
-    "identity" { Cmd-Identity }
-    "block" { Cmd-Block }
-    "usage" { Cmd-Usage }
-    "watch" { Cmd-Watch }
-    "hunt" { Cmd-Hunt }
-    "token" { Cmd-Token }
-    "status" { Cmd-Status }
-    "sessions" { Cmd-Sessions }
-    "model" { Cmd-Model }
-    "reid" { Cmd-Reid }
-    "version" { Cmd-Version }
-    "-v" { Cmd-Version }
-    "--version" { Cmd-Version }
-    "on" { Cmd-On }
-    "off" { Cmd-Off }
-    "proxy" { Cmd-Proxy }
-    "plugin" { Cmd-Plugin }
-    "warp" { Cmd-Warp }
-    "run" { Cmd-Run }
-    "doctor" { Cmd-Doctor }
-    "uninstall" { Cmd-Uninstall }
-    default { Cmd-Help }
+$timelineCommand = ([string]$Command).ToLowerInvariant()
+$timelineLogStart = $timelineCommand -ne "timeline"
+$cliStarted = Get-Date
+if ($timelineLogStart) {
+    $cliArgs = @()
+    if ($Rest) { foreach ($arg in $Rest) { if ($null -ne $arg) { $cliArgs += [string]$arg } } }
+    $cliParentPid = 0
+    try {
+        $cliSelf = Get-CimInstance Win32_Process -Filter ("ProcessId = " + $PID) -ErrorAction SilentlyContinue
+        if ($cliSelf) { $cliParentPid = [int]$cliSelf.ParentProcessId }
+    } catch { }
+    Write-Timeline "cli.start" ([ordered]@{
+        command = [string]$Command
+        args = @($cliArgs)
+        cwd = (Get-Location).Path
+        parentPid = $cliParentPid
+    })
+}
+try {
+    switch ($timelineCommand) {
+        "install" { Cmd-Install }
+        "reset" { Cmd-Reset }
+        "clear" { Cmd-Clear }
+        "verify" { Cmd-Verify }
+        "identity" { Cmd-Identity }
+        "block" { Cmd-Block }
+        "usage" { Cmd-Usage }
+        "watch" { Cmd-Watch }
+        "timeline" { Cmd-Timeline }
+        "hunt" { Cmd-Hunt }
+        "token" { Cmd-Token }
+        "status" { Cmd-Status }
+        "sessions" { Cmd-Sessions }
+        "model" { Cmd-Model }
+        "reid" { Cmd-Reid }
+        "version" { Cmd-Version }
+        "-v" { Cmd-Version }
+        "--version" { Cmd-Version }
+        "on" { Cmd-On }
+        "off" { Cmd-Off }
+        "vpn" { Cmd-Vpn }
+        "proxy" { Cmd-Proxy }
+        "plugin" { Cmd-Plugin }
+        "warp" { Cmd-Warp }
+        "run" { Cmd-Run }
+        "doctor" { Cmd-Doctor }
+        "uninstall" { Cmd-Uninstall }
+        default { Cmd-Help }
+    }
+} finally {
+    if ($timelineLogStart) {
+        Write-Timeline "cli.end" ([ordered]@{
+            command = [string]$Command
+            elapsedMs = [int]((Get-Date) - $cliStarted).TotalMilliseconds
+        })
+    }
 }
