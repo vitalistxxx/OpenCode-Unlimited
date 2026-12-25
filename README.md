@@ -456,7 +456,7 @@ node --test tests/js/plugin.test.mjs tests/js/log-watch.test.mjs tests/js/egress
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/ps/Run-Tests.ps1 -Only Capture
 ```
 
-PowerShell tests require Windows PowerShell 5.1 and Node on `PATH` (the Node helper tests are invoked by the watcher suites). The test hooks are environment overrides only (`OPENCODE_UNLIMITED_CONFIG_DIR`, `OPENCODE_UNLIMITED_DATA_DIR`, `OPENCODE_UNLIMITED_TRACE_URL`, `OPENCODE_UNLIMITED_ARMAN_API`, `OPENCODE_UNLIMITED_OPENCODE`, `OPENCODE_UNLIMITED_DUMPCAP`, `OPENCODE_UNLIMITED_MERGECAP`, `OPENCODE_UNLIMITED_CAPTURE_HELPER`, `OPENCODE_UNLIMITED_LIB_ONLY`, `OPENCODE_UNLIMITED_CAPTURE_LIB_ONLY`); defaults and production behavior are unchanged.
+PowerShell tests require Windows PowerShell 5.1 and Node on `PATH` (the Node helper tests are invoked by the watcher suites). The test hooks are environment overrides only (`OPENCODE_UNLIMITED_CONFIG_DIR`, `OPENCODE_UNLIMITED_DATA_DIR`, `OPENCODE_UNLIMITED_TRACE_URL`, `OPENCODE_UNLIMITED_ARMAN_API`, `OPENCODE_UNLIMITED_OPENCODE`, `OPENCODE_UNLIMITED_DUMPCAP`, `OPENCODE_UNLIMITED_MERGECAP`, `OPENCODE_UNLIMITED_CAPTURE_HELPER`, `OPENCODE_UNLIMITED_CAPTURE_ACTIVE_ADAPTERS`, `OPENCODE_UNLIMITED_LIB_ONLY`, `OPENCODE_UNLIMITED_CAPTURE_LIB_ONLY`); defaults and production behavior are unchanged.
 
 ---
 

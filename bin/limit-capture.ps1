@@ -266,6 +266,9 @@ function Get-NpcapHint([string]$Dumpcap, [string]$ErrorText) {
 }
 
 function Get-ActiveAdapterNames {
+    if ($env:OPENCODE_UNLIMITED_CAPTURE_ACTIVE_ADAPTERS) {
+        return @($env:OPENCODE_UNLIMITED_CAPTURE_ACTIVE_ADAPTERS -split '\s*;\s*' | Where-Object { $_ })
+    }
     $names = @()
     try {
         $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Up" })

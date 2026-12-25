@@ -82,7 +82,8 @@ function Invoke-CaptureLib {
         "OPENCODE_UNLIMITED_DUMPCAP",
         "OPENCODE_UNLIMITED_MERGECAP",
         "OPENCODE_UNLIMITED_TIMELINE",
-        "OPENCODE_UNLIMITED_FAKE_DUMPCAP_CTL"
+        "OPENCODE_UNLIMITED_FAKE_DUMPCAP_CTL",
+        "OPENCODE_UNLIMITED_CAPTURE_ACTIVE_ADAPTERS"
     )) {
         if (-not $names.Contains($name)) { $names.Add($name) }
     }

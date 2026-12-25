@@ -501,6 +501,7 @@ class FakeDumpcap {
                 OPENCODE_UNLIMITED_DUMPCAP = $fakeExe
                 OPENCODE_UNLIMITED_FAKE_DUMPCAP_CTL = $ctl
                 OPENCODE_UNLIMITED_TIMELINE = "1"
+                OPENCODE_UNLIMITED_CAPTURE_ACTIVE_ADAPTERS = "Arman VPN;Arman VPN 2;Ethernet"
             }
             $arm = Invoke-ProcessCapture -FileName "powershell.exe" -Arguments ('-NoProfile -ExecutionPolicy Bypass -File "' + $script:CaptureScript + '" -Action arm -ConfigDir "' + $cfg + '" -PostSec 5 -RingSeconds 10') -Env $env -TimeoutMs 40000
             $armText = $arm.StdOut + "`n" + $arm.StdErr

@@ -91,10 +91,41 @@ function Assert-ArrayEqual($Actual, $Expected, [string]$Message = "") {
     if ($a -ne $e) { throw ("expected array [{0}] got [{1}] {2}" -f $e, $a, $Message) }
 }
 
+if (-not ("OcuLongPath" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class OcuLongPath {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathName(string shortPath, StringBuilder longPath, uint capacity);
+    public static string Resolve(string path) {
+        if (string.IsNullOrEmpty(path)) { return path; }
+        StringBuilder buffer = new StringBuilder(1024);
+        uint needed = GetLongPathName(path, buffer, (uint)buffer.Capacity);
+        if (needed == 0) { return path; }
+        if (needed > buffer.Capacity) {
+            buffer = new StringBuilder((int)needed);
+            needed = GetLongPathName(path, buffer, (uint)buffer.Capacity);
+            if (needed == 0) { return path; }
+        }
+        return buffer.ToString();
+    }
+}
+"@
+}
+
+function Get-LongPath([string]$Path) {
+    if (-not $Path) { return $Path }
+    try { return [OcuLongPath]::Resolve($Path) } catch { return $Path }
+}
+
 function New-TempDir([string]$Prefix = "test") {
     $path = Join-Path $env:TEMP ("ocu-" + $Prefix + "-" + [guid]::NewGuid().ToString("N").Substring(0, 10))
     New-Item -ItemType Directory -Path $path -Force | Out-Null
-    return $path
+    # Expanded TEMP can be an 8.3 short path on CI runners; production resolves the
+    # real profile path, so normalize once here to keep assertions comparable.
+    return (Get-LongPath $path)
 }
 
 function Remove-TempDirSafe([string]$Path) {
