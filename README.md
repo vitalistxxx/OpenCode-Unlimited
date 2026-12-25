@@ -1,8 +1,5 @@
 # OpenCode-Unlimited
 
-## Repository is no longer maintained
-# Use [LarpCode](https://github.com/Tazmyan/LarpCode) instead
-
 Fixes OpenCode's daily free-message limit from the command line: shows the real meter, watches the log for the exact moment a limit lands, clears the stale limit banner, rotates a local device id, and moves you onto a fresh network exit when you ask it to. Works natively on macOS, Linux, and Windows 10/11.
 
 Nothing here writes to your registry, deletes a chat, or loses a message.
@@ -25,7 +22,7 @@ opencode-unlimited reset "/path/to/project"
 ### macOS / Linux
 
 ```bash
-git clone https://github.com/Tazmyan/OpenCode-Unlimited.git
+git clone https://github.com/Liam9086/OpenCode-Unlimited.git
 cd OpenCode-Unlimited
 chmod +x install.sh
 ./install.sh
@@ -34,7 +31,7 @@ chmod +x install.sh
 ### Windows
 
 ```powershell
-git clone https://github.com/Tazmyan/OpenCode-Unlimited.git
+git clone https://github.com/Liam9086/OpenCode-Unlimited.git
 cd OpenCode-Unlimited
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -460,6 +457,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/ps/Run-Tests.ps1 -Only
 ```
 
 PowerShell tests require Windows PowerShell 5.1 and Node on `PATH` (the Node helper tests are invoked by the watcher suites). The test hooks are environment overrides only (`OPENCODE_UNLIMITED_CONFIG_DIR`, `OPENCODE_UNLIMITED_DATA_DIR`, `OPENCODE_UNLIMITED_TRACE_URL`, `OPENCODE_UNLIMITED_ARMAN_API`, `OPENCODE_UNLIMITED_OPENCODE`, `OPENCODE_UNLIMITED_DUMPCAP`, `OPENCODE_UNLIMITED_MERGECAP`, `OPENCODE_UNLIMITED_CAPTURE_HELPER`, `OPENCODE_UNLIMITED_LIB_ONLY`, `OPENCODE_UNLIMITED_CAPTURE_LIB_ONLY`); defaults and production behavior are unchanged.
+
+---
+
+## Credits
+
+Originally created by [Tazmyan](https://github.com/Tazmyan). This repository continues the project with the Arman VPN rotation watcher, forensic timeline, one-shot capture and an isolated automated test suite.
 
 ---
 
