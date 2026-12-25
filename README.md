@@ -444,6 +444,23 @@ Compare `opencode-unlimited usage` with the exit address your VPN reports. Leaki
 **I want my machine id back.**
 Nothing was changed. `opencode-unlimited identity restore` deletes the shim and the state file.
 
+## Tests
+
+The repository ships automated tests that never touch your real `~/.config/opencode`, Startup folder, OpenCode service, Arman VPN session, or real capture processes. They use isolated temp config dirs, a local mock Arman API on a random loopback port, a fake `opencode` CLI, and a fake `dumpcap.exe`/`mergecap` for capture tests.
+
+```powershell
+# everything (Node plugin/log-watch/egress tests + PowerShell core/Arman/watch/vpn on/capture suites)
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/ps/Run-Tests.ps1
+
+# Node-only suites (also work on macOS/Linux)
+node --test tests/js/plugin.test.mjs tests/js/log-watch.test.mjs tests/js/egress.test.mjs
+
+# one PowerShell suite, e.g. capture or Arman rotation
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/ps/Run-Tests.ps1 -Only Capture
+```
+
+PowerShell tests require Windows PowerShell 5.1 and Node on `PATH` (the Node helper tests are invoked by the watcher suites). The test hooks are environment overrides only (`OPENCODE_UNLIMITED_CONFIG_DIR`, `OPENCODE_UNLIMITED_DATA_DIR`, `OPENCODE_UNLIMITED_TRACE_URL`, `OPENCODE_UNLIMITED_ARMAN_API`, `OPENCODE_UNLIMITED_OPENCODE`, `OPENCODE_UNLIMITED_DUMPCAP`, `OPENCODE_UNLIMITED_MERGECAP`, `OPENCODE_UNLIMITED_CAPTURE_HELPER`, `OPENCODE_UNLIMITED_LIB_ONLY`, `OPENCODE_UNLIMITED_CAPTURE_LIB_ONLY`); defaults and production behavior are unchanged.
+
 ---
 
 ## Issues and help

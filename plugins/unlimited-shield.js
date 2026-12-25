@@ -370,7 +370,7 @@ export default {
     loaded = true
     lastFlush = Date.now()
     const payload = markerPayload()
-    flushMarker()
+    writeMarker(payload)
 
     try {
       await ctx?.storage?.set?.("shield", payload)

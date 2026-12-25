@@ -14,8 +14,8 @@ $ProgressPreference = "SilentlyContinue"
 
 $script:UserHome = [Environment]::GetFolderPath("UserProfile")
 if (-not $script:UserHome) { $script:UserHome = $env:USERPROFILE }
-$script:ConfigDir = Join-Path $script:UserHome ".config\opencode"
-$script:DataDir = Join-Path $script:UserHome ".local\share\opencode"
+$script:ConfigDir = if ($env:OPENCODE_UNLIMITED_CONFIG_DIR) { [System.IO.Path]::GetFullPath([string]$env:OPENCODE_UNLIMITED_CONFIG_DIR) } else { Join-Path $script:UserHome ".config\opencode" }
+$script:DataDir = if ($env:OPENCODE_UNLIMITED_DATA_DIR) { [System.IO.Path]::GetFullPath([string]$env:OPENCODE_UNLIMITED_DATA_DIR) } else { Join-Path $script:UserHome ".local\share\opencode" }
 $script:StateFile = Join-Path $script:ConfigDir "unlimited.json"
 $script:InfoFile = Join-Path $script:ConfigDir "unlimited-info.json"
 $script:PluginDir = Join-Path $script:ConfigDir "plugins"
@@ -44,7 +44,8 @@ else { $script:LocalRoot = Join-Path $script:UserHome "AppData\Local\opencode-un
 $script:AuthSnapshotDir = Join-Path $script:LocalRoot "auth-snapshot"
 $script:AuthSnapshot = Join-Path $script:AuthSnapshotDir "auth.json"
 $script:Gateway = "https://opencode.ai/inference/openai/v1/chat/completions"
-$script:TraceUrl = "https://cloudflare.com/cdn-cgi/trace"
+$script:TraceUrl = if ($env:OPENCODE_UNLIMITED_TRACE_URL) { [string]$env:OPENCODE_UNLIMITED_TRACE_URL } else { "https://cloudflare.com/cdn-cgi/trace" }
+$script:ArmanApi = if ($env:OPENCODE_UNLIMITED_ARMAN_API) { ([string]$env:OPENCODE_UNLIMITED_ARMAN_API).TrimEnd("/") } else { "http://127.0.0.1:10820" }
 $script:DefaultModel = "deepseek-v4.1-flash-free"
 $script:DefaultBridgePort = 8899
 $script:SlowProxyMs = 3500
@@ -218,6 +219,10 @@ function Save-Config($cfg) {
 }
 
 function Resolve-OpenCode {
+    if ($env:OPENCODE_UNLIMITED_OPENCODE) {
+        $override = [string]$env:OPENCODE_UNLIMITED_OPENCODE
+        if ($override.Trim()) { return $override }
+    }
     $cmd = Get-Command opencode -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $candidates = @(
@@ -1246,7 +1251,7 @@ function Get-ArmanToken {
 }
 
 function Invoke-ArmanRequest([string]$Method, [string]$Path, $Body, [int]$TimeoutSec = 8) {
-    $url = "http://127.0.0.1:10820" + $Path
+    $url = $script:ArmanApi + $Path
     $token = Get-ArmanToken
     $headers = @{}
     if ($token) { $headers["Authorization"] = "Bearer " + $token }
@@ -1666,7 +1671,7 @@ function Show-ArmanLocations([switch]$RefreshPing) {
     Write-Step "==> Arman VPN locations (ping order)"
     $loc = Update-ArmanLocations -RefreshPing:$RefreshPing
     if (-not $loc) {
-        Write-Bad "Arman VPN API is not answering at http://127.0.0.1:10820"
+        Write-Bad ("Arman VPN API is not answering at " + $script:ArmanApi)
         Write-Info "open the Arman VPN client first"
         return
     }
@@ -1699,7 +1704,7 @@ function Show-VpnStatus {
     $watchUp = $watchPid -gt 0 -and (Get-Process -Id $watchPid -ErrorAction SilentlyContinue)
     $live = Test-PluginLive
     if (-not $status) {
-        Write-Warn2 "API      : not reachable at http://127.0.0.1:10820 (is the Arman VPN client open?)"
+        Write-Warn2 ("API      : not reachable at " + $script:ArmanApi + " (is the Arman VPN client open?)")
     } else {
         $phase = [string]$status.state.phase
         $tunOn = ($status.tun -and [string]$status.tun.state -eq "on") -or ([string]$status.system_proxy -eq "tun")
@@ -1740,7 +1745,7 @@ function Cmd-VpnOn {
     if (-not $status) {
         $api = Get-ArmanStatus
         if (-not $api) {
-            Write-Bad "Arman VPN is not answering at http://127.0.0.1:10820"
+            Write-Bad ("Arman VPN is not answering at " + $script:ArmanApi)
             Write-Info "install/open Arman VPN once, set TUN mode, then rerun: opencode-unlimited vpn on"
         } else {
             Write-Bad "Arman VPN did not reach the running TUN state"
@@ -1812,11 +1817,11 @@ function Cmd-VpnOn {
     Write-Step ""
     Stop-WatcherDaemon
     $watcherUp = Start-WatcherDaemon
-    $captureHelper = Join-Path $script:ScriptDir "limit-capture.ps1"
+    $captureHelper = if ($env:OPENCODE_UNLIMITED_CAPTURE_HELPER) { [string]$env:OPENCODE_UNLIMITED_CAPTURE_HELPER } else { Join-Path $script:ScriptDir "limit-capture.ps1" }
     $captureArmed = $false
     if (Test-Path -LiteralPath $captureHelper) {
         try {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $captureHelper arm *> $null
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $captureHelper arm -ConfigDir $script:ConfigDir *> $null
             $captureArmed = ($LASTEXITCODE -eq 0)
         } catch {
             $captureArmed = $false
@@ -3420,7 +3425,7 @@ function Invoke-AutoSetup($cfg, [switch]$KeepId, [switch]$NoReid, [switch]$NoPro
                 Write-Bad "Arman VPN did not reach the running TUN state"
                 Write-Info "set Arman system proxy mode to tun once, then rerun: opencode-unlimited on"
             } else {
-                Write-Bad "Arman VPN client did not answer on 127.0.0.1:10820"
+                Write-Bad ("Arman VPN client did not answer at " + $script:ArmanApi)
                 Write-Info "open Arman VPN once, or force the legacy pool with: opencode-unlimited on -Proxy"
             }
             return $false
@@ -4128,6 +4133,8 @@ function Cmd-Help {
     Write-Info "run <args...>        run opencode, rotate on free-limit"
     Write-Info "uninstall            remove plugin, slash commands, state"
 }
+
+if ($env:OPENCODE_UNLIMITED_LIB_ONLY -eq "1") { return }
 
 $timelineCommand = ([string]$Command).ToLowerInvariant()
 $timelineLogStart = $timelineCommand -ne "timeline"

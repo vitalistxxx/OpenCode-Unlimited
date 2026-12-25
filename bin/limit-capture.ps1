@@ -36,9 +36,13 @@ if ($SnapLen -lt 128) { $SnapLen = 128 }
 if ($SnapLen -gt 2048) { $SnapLen = 2048 }
 
 if (-not $ConfigDir) {
-    $userHome = [Environment]::GetFolderPath("UserProfile")
-    if (-not $userHome) { $userHome = $env:USERPROFILE }
-    $ConfigDir = Join-Path $userHome ".config\opencode"
+    if ($env:OPENCODE_UNLIMITED_CONFIG_DIR) {
+        $ConfigDir = [System.IO.Path]::GetFullPath([string]$env:OPENCODE_UNLIMITED_CONFIG_DIR)
+    } else {
+        $userHome = [Environment]::GetFolderPath("UserProfile")
+        if (-not $userHome) { $userHome = $env:USERPROFILE }
+        $ConfigDir = Join-Path $userHome ".config\opencode"
+    }
 }
 
 $CaptureDir = Join-Path $ConfigDir "limit-captures"
@@ -194,6 +198,14 @@ function Get-DumpcapPath([string]$Override) {
 }
 
 function Get-MergecapPath([string]$Dumpcap) {
+    if ($env:OPENCODE_UNLIMITED_MERGECAP) {
+        $override = [string]$env:OPENCODE_UNLIMITED_MERGECAP
+        if ($override -and (Test-Path -LiteralPath $override)) {
+            return (Resolve-Path -LiteralPath $override).ProviderPath
+        }
+        $oc = Get-Command $override -ErrorAction SilentlyContinue
+        if ($oc -and $oc.Source) { return $oc.Source }
+    }
     if (-not $Dumpcap) { return $null }
     $dir = Split-Path -Parent $Dumpcap
     if (-not $dir) { return $null }
@@ -619,7 +631,19 @@ function Start-CaptureDumpcap([string]$DumpcapPath, $Iface, [string]$FilterText,
         "-b", ("files:" + [string]$RingFiles),
         "-w", $Pattern
     )
-    return (Start-Process -FilePath $DumpcapPath -ArgumentList (ConvertTo-ArgString $dumpArgs) -WindowStyle Hidden -PassThru -RedirectStandardOutput $OutPath -RedirectStandardError $ErrPath)
+    # Launch through cmd.exe with its own file redirection so the Process object keeps a
+    # real handle and we can read ExitCode after the process exits (Start-Process -PassThru
+    # with -Redirect* returns an object whose ExitCode is always empty on Windows PowerShell 5.1).
+    $exe = (ConvertTo-ArgString @($DumpcapPath))
+    $inner = $exe + " " + (ConvertTo-ArgString $dumpArgs) + " > " + (ConvertTo-ArgString @($OutPath)) + " 2> " + (ConvertTo-ArgString @($ErrPath))
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Join-Path $env:SystemRoot "System32\cmd.exe")
+    $psi.Arguments = "/d /s /c `"" + $inner + "`""
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $dir = Split-Path -Parent $DumpcapPath
+    if ($dir) { $psi.WorkingDirectory = $dir }
+    return [System.Diagnostics.Process]::Start($psi)
 }
 
 function Get-DumpcapFailureText([string]$ErrPath, [string]$OutPath) {
@@ -1176,6 +1200,8 @@ function Invoke-CaptureArm {
     if (-not $lateState) { Clear-StaleCaptureState }
     return $false
 }
+
+if ($env:OPENCODE_UNLIMITED_CAPTURE_LIB_ONLY -eq "1") { return }
 
 $ok = $true
 switch ($Action) {
