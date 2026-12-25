@@ -171,7 +171,9 @@ opencode-unlimited capture list       # saved incident folders and sizes
 opencode-unlimited capture stop       # disarm and discard the pre-roll ring
 ```
 
-`capture` starts a hidden agent that runs Wireshark's `dumpcap` in ring mode on the Arman VPN TUN interface (or the default-route adapter when Arman is not present), filtered to `opencode.ai` and `models.opencode.ai` on TCP 443. The ring keeps a rolling pre-roll (by default 20 files, 30 s or 1 MB each) with a 512-byte snapshot length. When the watcher logs `limit.detected` to the timeline, the agent keeps recording for `-PostSec` seconds (default 90, so the Arman switch, service refresh and your resend fall inside the window), stops `dumpcap`, merges the ring files with `mergecap` when available, writes the incident metadata, and exits. One arm captures one incident; run `capture` again after an incident or reboot.
+`capture` starts a hidden agent that runs Wireshark's `dumpcap` in ring mode on the Arman VPN TUN interface (or the default-route adapter when Arman is not present), filtered to `opencode.ai` and `models.opencode.ai` on TCP 443. The ring keeps a rolling pre-roll (by default 20 files, 30 s or 1 MB each) with a 512-byte snapshot length. When the watcher logs `limit.detected` to the timeline, the agent keeps recording for `-PostSec` seconds (default 90, so the Arman switch, service refresh and your resend fall inside the window), stops `dumpcap`, merges the ring files with `mergecap` when available, writes the incident metadata, and exits.
+
+`opencode-unlimited vpn on` (and therefore the Startup launcher on the next login) arms the capture automatically when Npcap is available, so it runs alongside the timeline logger. If the Arman TUN adapter detaches during a server switch, the agent keeps its place in the timeline, waits for the adapter, re-resolves the OpenCode hosts, restarts `dumpcap` and keeps recording; post-trigger segments from before and after the switch are merged into the same incident. One arm captures one incident; run `capture` again after an incident. If the agent cannot start or keeps failing, it cleans up its ring/work files instead of leaving a stale capture behind.
 
 ```powershell
 opencode-unlimited capture -PostSec 120
@@ -179,12 +181,12 @@ opencode-unlimited capture -Interface "Arman VPN"
 opencode-unlimited capture -Filter "tcp port 443 and host opencode.ai"
 ```
 
-Output goes to `~/.config/opencode/limit-captures/incident-<UTC time>/`: `packets.pcapng` (or a `parts\` folder when merging is unavailable or fails) and `incident.json` with the trigger event, interface, filter, size and dumpcap exit state. The same `capture.armed`, `capture.trigger`, `capture.saved`, `capture.stop`, and `capture.arm_failed` events appear in the timeline.
+Output goes to `~/.config/opencode/limit-captures/incident-<UTC time>/`: `packets.pcapng` (or a `parts\` folder when merging is unavailable or fails) and `incident.json` with the trigger event, interface, filter, size and dumpcap exit state. The same `capture.armed`, `capture.restart`, `capture.trigger`, `capture.saved`, `capture.stop`, `capture.dumpcap_error`, `capture.agent_failed`, and `capture.arm_failed` events appear in the timeline.
 
 Requirements and limits:
 
 - Needs Wireshark's `dumpcap.exe` and Npcap. Wireshark 4.x installers include `npcap-*.exe` in the Wireshark folder; run it once as administrator and leave `Restrict Npcap driver's access to Administrators only` unchecked so this non-admin agent can capture. Older WinPcap is rejected by current `dumpcap`.
-- The watcher must be running (`vpn on`) because the trigger is its `limit.detected` timeline event.
+- The watcher must be running (`vpn on`) because the trigger is its `limit.detected` timeline event. `vpn on` also arms the capture; after an incident or reboot run `capture` again (or just `vpn on`) to re-arm.
 - Traffic stays TLS-encrypted: the capture shows connection reuse, handshakes, resets, retransmissions and timing, not HTTP bodies. Only the OpenCode hosts are captured, headers are truncated (512 bytes) and files stay local; delete an incident folder when you are done with it.
 - `capture status` reports a missing Npcap before you rely on it; arming fails with the installer path and hint instead of leaving a dead agent behind.
 

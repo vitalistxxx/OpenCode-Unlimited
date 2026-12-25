@@ -1812,12 +1812,24 @@ function Cmd-VpnOn {
     Write-Step ""
     Stop-WatcherDaemon
     $watcherUp = Start-WatcherDaemon
+    $captureHelper = Join-Path $script:ScriptDir "limit-capture.ps1"
+    $captureArmed = $false
+    if (Test-Path -LiteralPath $captureHelper) {
+        try {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $captureHelper arm *> $null
+            $captureArmed = ($LASTEXITCODE -eq 0)
+        } catch {
+            $captureArmed = $false
+        }
+    }
     $auto = Install-AutoStart
     $cfg.autoStart = [bool]$auto
     Save-Config $cfg
     Write-Step ""
     if ($watcherUp) { Write-Ok "auto mode: Arman TUN + shield plugin + watcher" }
     else { Write-Warn2 "Arman TUN and shield are ready, but the watcher did not stay up" }
+    if ($captureArmed) { Write-Info "capture  : armed (one-shot for the next limit; see: opencode-unlimited capture status)" }
+    elseif (Test-Path -LiteralPath $captureHelper) { Write-Info "capture  : not armed (check: opencode-unlimited capture status)" }
     Write-Info "autostart: Startup folder launcher (no admin rights required)"
     Write-Info "each new free-limit line moves Arman in ping order, restarts the OpenCode service, and ignores lines from the old server run"
     Write-Info "timeline : all limit, VPN, script and service events go to $($script:TimelineFile)"
@@ -1829,6 +1841,7 @@ function Cmd-VpnOn {
         serviceRefreshed = [bool]$refresh
         servicePid = if ($refresh) { [int]$refresh.Pid } else { 0 }
         watcher = [bool]$watcherUp
+        captureArmed = [bool]$captureArmed
         autostart = [bool]$auto
         timeline = $script:TimelineFile
     })

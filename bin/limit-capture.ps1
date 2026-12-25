@@ -395,6 +395,8 @@ function Clear-StaleCaptureState {
     if (Test-Path -LiteralPath $StateFile) { Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue; $changed = $true }
     if (Test-Path -LiteralPath $PidFile) { Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue; $changed = $true }
     if (Test-Path -LiteralPath $RingDir) { Remove-Item -LiteralPath $RingDir -Recurse -Force -ErrorAction SilentlyContinue; $changed = $true }
+    $workDir = Join-Path $CaptureDir "work"
+    if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue; $changed = $true }
     if ($changed) {
         Write-Timeline "capture.stale_cleanup" ([ordered]@{ staleDumpcapPid = $staleDumpPid })
     }
@@ -453,7 +455,7 @@ function Find-LimitTrigger([string]$Path, [ref]$Offset, [DateTime]$ArmAt) {
     return $null
 }
 
-function Save-CaptureIncident($Trigger, [DateTime]$TriggeredAt, [DateTime]$ArmAt, $InterfaceInfo, [string]$FilterText, [string]$Dumpcap, [int]$DumpExitCode, [bool]$DumpExitedEarly, [string]$DumpErrPath) {
+function Save-CaptureIncident($Trigger, [DateTime]$TriggeredAt, [DateTime]$ArmAt, $InterfaceInfo, [string]$FilterText, [string]$Dumpcap, [int]$DumpExitCode, [bool]$DumpExitedEarly, [string]$DumpErrPath, [string]$WorkDir = "", [int]$Restarts = 0) {
     $baseName = "incident-" + $TriggeredAt.ToUniversalTime().ToString("yyyyMMdd-HHmmss")
     $incidentDir = Join-Path $CaptureDir $baseName
     $suffix = 1
@@ -464,13 +466,18 @@ function Save-CaptureIncident($Trigger, [DateTime]$TriggeredAt, [DateTime]$ArmAt
     New-Item -ItemType Directory -Path $incidentDir -Force | Out-Null
     $partsDir = Join-Path $incidentDir "parts"
     New-Item -ItemType Directory -Path $partsDir -Force | Out-Null
-    $sourceFiles = @()
-    if (Test-Path -LiteralPath $RingDir) {
-        $sourceFiles = @(Get-ChildItem -LiteralPath $RingDir -File -Filter "*.pcapng" -ErrorAction SilentlyContinue | Sort-Object Name)
+    $collected = @()
+    foreach ($dir in @($WorkDir, $RingDir)) {
+        if ($dir -and (Test-Path -LiteralPath $dir)) {
+            $collected += @(Get-ChildItem -LiteralPath $dir -Recurse -File -Filter "*.pcapng" -ErrorAction SilentlyContinue)
+        }
     }
+    $sourceFiles = @($collected | Sort-Object @{ Expression = { $_.LastWriteTimeUtc } }, @{ Expression = { $_.FullName } })
     $copied = @()
+    $partIndex = 0
     foreach ($file in $sourceFiles) {
-        $dest = Join-Path $partsDir $file.Name
+        $partIndex += 1
+        $dest = Join-Path $partsDir (("{0:d3}-{1}" -f $partIndex, $file.Name))
         try {
             $in = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
             try {
@@ -563,6 +570,8 @@ function Save-CaptureIncident($Trigger, [DateTime]$TriggeredAt, [DateTime]$ArmAt
         dumpcapExitCode  = $DumpExitCode
         dumpcapExitedEarly = $DumpExitedEarly
         dumpcapError     = (Read-TextFile $DumpErrPath).Trim()
+        restarts         = $Restarts
+        sourceFiles      = @($sourceFiles | ForEach-Object { [string]$_.Name })
         mergeStatus      = $mergeStatus
         mergeError       = $mergeError
         packets          = if ($packetsPath) { "packets.pcapng" } else { "" }
@@ -581,6 +590,7 @@ function Save-CaptureIncident($Trigger, [DateTime]$TriggeredAt, [DateTime]$ArmAt
         fileCount        = $fileCount
         bytes            = $totalBytes
         mergeStatus      = $mergeStatus
+        restarts         = $Restarts
         triggerRun       = if ($trigData -and $trigData.run) { [string]$trigData.run } else { "" }
         triggerReason    = if ($trigData -and $trigData.reason) { [string]$trigData.reason } else { "" }
         dumpcapExitedEarly = $DumpExitedEarly
@@ -595,6 +605,54 @@ function Save-CaptureIncident($Trigger, [DateTime]$TriggeredAt, [DateTime]$ArmAt
     }
     Write-Info ("metadata : " + $metaPath)
     return [pscustomobject]@{ Ok = $true; Path = $incidentDir; Packets = $packetsPath; Files = @($savedFiles); Bytes = $totalBytes; MergeStatus = $mergeStatus }
+}
+
+function Start-CaptureDumpcap([string]$DumpcapPath, $Iface, [string]$FilterText, [string]$ErrPath, [string]$OutPath, [string]$Pattern) {
+    $dumpArgs = @(
+        "-i", [string]$Iface.Index,
+        "-q",
+        "-F", "pcapng",
+        "-s", [string]$SnapLen,
+        "-f", $FilterText,
+        "-b", ("filesize:" + [string]$PreFileKb),
+        "-b", ("duration:" + [string]$RingSeconds),
+        "-b", ("files:" + [string]$RingFiles),
+        "-w", $Pattern
+    )
+    return (Start-Process -FilePath $DumpcapPath -ArgumentList (ConvertTo-ArgString $dumpArgs) -WindowStyle Hidden -PassThru -RedirectStandardOutput $OutPath -RedirectStandardError $ErrPath)
+}
+
+function Get-DumpcapFailureText([string]$ErrPath, [string]$OutPath) {
+    return ((Read-TextFile $ErrPath) + " " + (Read-TextFile $OutPath)).Trim()
+}
+
+function Test-TransientDumpcapFailure([string]$ErrorText, [int]$ExitCode) {
+    if ($ExitCode -eq 0) { return $true }
+    if (-not $ErrorText) { return $false }
+    return ($ErrorText -match '(?i)no longer attached|not attached|disappeared|been removed|does not exist|no such device|failed to set hardware filter|network adapter|interface.*(?:removed|unavailable|not found)')
+}
+
+function Write-CaptureAgentState([string]$Status, [string]$Dumpcap, [int]$DumpcapPid, $Iface, [string]$FilterText, [DateTime]$ArmAt, [string]$Pattern) {
+    $state = [ordered]@{
+        status          = $Status
+        agentPid        = $PID
+        dumpcapPid      = $DumpcapPid
+        dumpcapPath     = $Dumpcap
+        interfaceIndex  = [int]$Iface.Index
+        interfaceName   = [string]$Iface.Name
+        interfaceDevice = [string]$Iface.Device
+        filter          = $FilterText
+        armAt           = $ArmAt.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+        postSec         = $PostSec
+        preFileKb       = $PreFileKb
+        ringFiles       = $RingFiles
+        ringSeconds     = $RingSeconds
+        snapLen         = $SnapLen
+        ringDir         = $RingDir
+        ringPattern     = $Pattern
+        configDir       = $ConfigDir
+    }
+    Write-TextFile $StateFile (($state | ConvertTo-Json -Depth 5) + "`n")
 }
 
 function Invoke-CaptureAgent {
@@ -616,25 +674,17 @@ function Invoke-CaptureAgent {
         Write-Bad ("capture interface not found: " + $Interface)
         return $false
     }
-    $effectiveFilter = $Filter
-    if (-not $effectiveFilter -or -not $effectiveFilter.Trim()) { $effectiveFilter = Resolve-CaptureFilter "" }
+    $preferredName = [string]$iface.Name
+    $customFilter = [bool]($Filter -and $Filter.Trim())
+    if ($customFilter) { $effectiveFilter = $Filter.Trim() } else { $effectiveFilter = Resolve-CaptureFilter "" }
     $armAt = (Get-Date).ToUniversalTime()
+    $workDir = Join-Path $CaptureDir "work"
     $ringPattern = Join-Path $RingDir "ocu-ring.pcapng"
+    if (Test-Path -LiteralPath $workDir) { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $RingDir) { Remove-Item -LiteralPath $RingDir -Recurse -Force -ErrorAction SilentlyContinue }
     New-Item -ItemType Directory -Path $RingDir -Force | Out-Null
     $dumpOut = Join-Path $RingDir "dumpcap.out"
     $dumpErr = Join-Path $RingDir "dumpcap.err"
-    $dumpArgs = @(
-        "-i", [string]$iface.Index,
-        "-q",
-        "-F", "pcapng",
-        "-s", [string]$SnapLen,
-        "-f", $effectiveFilter,
-        "-b", ("filesize:" + [string]$PreFileKb),
-        "-b", ("duration:" + [string]$RingSeconds),
-        "-b", ("files:" + [string]$RingFiles),
-        "-w", $ringPattern
-    )
     $dumpProc = $null
     $stateWritten = $false
     $saved = $false
@@ -642,36 +692,23 @@ function Invoke-CaptureAgent {
     if (Test-Path -LiteralPath $TimelineFile) {
         try { $offset = [long](Get-Item -LiteralPath $TimelineFile).Length } catch { $offset = 0 }
     }
+    $triggered = $false
+    $trigger = $null
+    $triggeredAt = $null
+    $deadline = $null
+    $restartCount = 0
+    $fatalCount = 0
     try {
-        $dumpProc = Start-Process -FilePath $dumpcap -ArgumentList (ConvertTo-ArgString $dumpArgs) -WindowStyle Hidden -PassThru -RedirectStandardOutput $dumpOut -RedirectStandardError $dumpErr
-        Start-Sleep -Milliseconds 900
+        $dumpProc = Start-CaptureDumpcap $dumpcap $iface $effectiveFilter $dumpErr $dumpOut $ringPattern
+        Start-Sleep -Milliseconds 800
         $dumpProc.Refresh()
         if ($dumpProc.HasExited) {
-            $errText = ((Read-TextFile $dumpErr) + " " + (Read-TextFile $dumpOut)).Trim()
+            $errText = Get-DumpcapFailureText $dumpErr $dumpOut
             Write-Timeline "capture.agent_failed" ([ordered]@{ reason = "dumpcap_exited"; exitCode = [int]$dumpProc.ExitCode; error = $errText; interface = [string]$iface.Name; filter = $effectiveFilter })
             Write-Bad ("dumpcap stopped at start (exit " + [string]$dumpProc.ExitCode + "): " + $errText)
             return $false
         }
-        $state = [ordered]@{
-            status          = "armed"
-            agentPid        = $PID
-            dumpcapPid      = [int]$dumpProc.Id
-            dumpcapPath     = $dumpcap
-            interfaceIndex  = [int]$iface.Index
-            interfaceName   = [string]$iface.Name
-            interfaceDevice = [string]$iface.Device
-            filter          = $effectiveFilter
-            armAt           = $armAt.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
-            postSec         = $PostSec
-            preFileKb       = $PreFileKb
-            ringFiles       = $RingFiles
-            ringSeconds     = $RingSeconds
-            snapLen         = $SnapLen
-            ringDir         = $RingDir
-            ringPattern     = $ringPattern
-            configDir       = $ConfigDir
-        }
-        Write-TextFile $StateFile (($state | ConvertTo-Json -Depth 5) + "`n")
+        Write-CaptureAgentState "armed" $dumpcap ([int]$dumpProc.Id) $iface $effectiveFilter $armAt $ringPattern
         Write-TextFile $PidFile ([string]$PID)
         $stateWritten = $true
         Write-Step "==> limit capture armed"
@@ -693,56 +730,157 @@ function Invoke-CaptureAgent {
             ringSeconds     = $RingSeconds
             snapLen         = $SnapLen
         })
-        $trigger = $null
         while ($true) {
-            try { $dumpProc.Refresh() } catch { }
-            if ($dumpProc.HasExited) {
-                $errText = ((Read-TextFile $dumpErr) + " " + (Read-TextFile $dumpOut)).Trim()
-                Write-Timeline "capture.agent_failed" ([ordered]@{ reason = "dumpcap_exited"; exitCode = [int]$dumpProc.ExitCode; error = $errText })
-                Write-Bad ("dumpcap stopped while armed (exit " + [string]$dumpProc.ExitCode + "): " + $errText)
-                return $false
+            $now = Get-Date
+            if (-not $triggered) {
+                $trigger = Find-LimitTrigger $TimelineFile ([ref]$offset) $armAt
+                if ($trigger) {
+                    $triggered = $true
+                    $triggeredAt = $now
+                    $deadline = $triggeredAt.AddSeconds($PostSec)
+                    $trigData = if ($trigger.data) { $trigger.data } else { $null }
+                    $trigRun = if ($trigData -and $trigData.run) { [string]$trigData.run } else { "" }
+                    $trigMsg = if ($trigData -and $trigData.message) { [string]$trigData.message } else { "" }
+                    $trigReason = if ($trigData -and $trigData.reason) { [string]$trigData.reason } else { "" }
+                    $pidForTrigger = 0
+                    if ($dumpProc) {
+                        try { $dumpProc.Refresh(); if (-not $dumpProc.HasExited) { $pidForTrigger = [int]$dumpProc.Id } } catch { }
+                    }
+                    Write-Timeline "capture.trigger" ([ordered]@{
+                        run       = $trigRun
+                        message   = $trigMsg
+                        reason    = $trigReason
+                        logAt     = if ($trigData -and $trigData.at) { [string]$trigData.at } else { "" }
+                        eventAt   = [string]$trigger.at
+                        armedSec  = [int]($triggeredAt.ToUniversalTime() - $armAt).TotalSeconds
+                        dumpcapPid = $pidForTrigger
+                    })
+                    Write-CaptureAgentState "post" $dumpcap $pidForTrigger $iface $effectiveFilter $armAt $ringPattern
+                    Write-Step ("==> free limit seen; keeping capture for " + $PostSec + "s")
+                    Write-Info ("trigger  : run=" + $trigRun + "  reason=" + $trigReason)
+                }
             }
-            $trigger = Find-LimitTrigger $TimelineFile ([ref]$offset) $armAt
-            if ($trigger) { break }
-            Start-Sleep -Milliseconds 500
-        }
-        $triggeredAt = Get-Date
-        $trigData = if ($trigger.data) { $trigger.data } else { $null }
-        $trigRun = if ($trigData -and $trigData.run) { [string]$trigData.run } else { "" }
-        $trigMsg = if ($trigData -and $trigData.message) { [string]$trigData.message } else { "" }
-        $trigReason = if ($trigData -and $trigData.reason) { [string]$trigData.reason } else { "" }
-        Write-Timeline "capture.trigger" ([ordered]@{
-            run       = $trigRun
-            message   = $trigMsg
-            reason    = $trigReason
-            logAt     = if ($trigData -and $trigData.at) { [string]$trigData.at } else { "" }
-            eventAt   = [string]$trigger.at
-            armedSec  = [int]($triggeredAt.ToUniversalTime() - $armAt).TotalSeconds
-            dumpcapPid = [int]$dumpProc.Id
-        })
-        Write-Step ("==> free limit seen; keeping capture for " + $PostSec + "s")
-        Write-Info ("trigger  : run=" + $trigRun + "  reason=" + $trigReason)
-        $deadline = $triggeredAt.AddSeconds($PostSec)
-        while ((Get-Date) -lt $deadline) {
-            try { $dumpProc.Refresh() } catch { }
-            if ($dumpProc.HasExited) { break }
-            $left = ($deadline - (Get-Date)).TotalMilliseconds
-            if ($left -le 0) { break }
-            $wait = if ($left -lt 500) { [int]$left } else { 500 }
-            if ($wait -gt 0) { Start-Sleep -Milliseconds $wait }
+            $alive = $false
+            if ($dumpProc) {
+                try { $dumpProc.Refresh(); $alive = -not $dumpProc.HasExited } catch { $alive = $false }
+            }
+            if (-not $alive) {
+                if ($dumpProc) {
+                    $exitCode = 0
+                    try { $dumpProc.Refresh(); if ($dumpProc.HasExited) { $exitCode = [int]$dumpProc.ExitCode } } catch { }
+                    $errText = Get-DumpcapFailureText $dumpErr $dumpOut
+                    if ($triggered -and (Test-Path -LiteralPath $RingDir)) {
+                        $pcapFiles = @(Get-ChildItem -LiteralPath $RingDir -File -Filter "*.pcapng" -ErrorAction SilentlyContinue)
+                        if ($pcapFiles.Count -gt 0) {
+                            $segIndex = @(Get-ChildItem -LiteralPath $workDir -Directory -ErrorAction SilentlyContinue).Count
+                            $segDir = Join-Path $workDir ("seg-" + $segIndex.ToString("00"))
+                            New-Item -ItemType Directory -Path $segDir -Force | Out-Null
+                            foreach ($pf in $pcapFiles) {
+                                try { Move-Item -LiteralPath $pf.FullName -Destination (Join-Path $segDir $pf.Name) -Force -ErrorAction Stop } catch { }
+                            }
+                        }
+                    }
+                    $transient = Test-TransientDumpcapFailure $errText $exitCode
+                    if (-not $transient) {
+                        $fatalCount += 1
+                        $shortErr = ($errText -replace "\s+", " ").Trim()
+                        if ($shortErr.Length -gt 400) { $shortErr = $shortErr.Substring(0, 400) }
+                        Write-Timeline "capture.dumpcap_error" ([ordered]@{ exitCode = $exitCode; error = $shortErr; fatalCount = $fatalCount; triggered = $triggered })
+                        if ($fatalCount -ge 3) {
+                            Write-Timeline "capture.agent_failed" ([ordered]@{ reason = "dumpcap_exited"; exitCode = $exitCode; error = $shortErr; restarts = $restartCount })
+                            Write-Bad ("dumpcap failed repeatedly (exit " + $exitCode + "): " + $shortErr)
+                            return $false
+                        }
+                    } else {
+                        $fatalCount = 0
+                    }
+                    $dumpProc = $null
+                }
+                if ($triggered -and (Get-Date) -ge $deadline) { break }
+                Start-Sleep -Milliseconds 700
+                if ($triggered -and (Get-Date) -ge $deadline) { break }
+                $newIface = $null
+                $listNow = Invoke-DumpcapList $dumpcap
+                if ($listNow.Ok) {
+                    $newIface = Select-CaptureInterface $listNow.Interfaces $preferredName
+                    if (-not $newIface) { $newIface = Select-CaptureInterface $listNow.Interfaces "" }
+                }
+                if (-not $newIface) { continue }
+                if ($triggered -and (Get-Date) -ge $deadline) { break }
+                $iface = $newIface
+                if (-not $customFilter) {
+                    try {
+                        $refreshed = Resolve-CaptureFilter ""
+                        if ($refreshed -and $refreshed.Trim()) { $effectiveFilter = $refreshed.Trim() }
+                    } catch { }
+                }
+                if (Test-Path -LiteralPath $RingDir) { Remove-Item -LiteralPath $RingDir -Recurse -Force -ErrorAction SilentlyContinue }
+                New-Item -ItemType Directory -Path $RingDir -Force | Out-Null
+                $dumpOut = Join-Path $RingDir "dumpcap.out"
+                $dumpErr = Join-Path $RingDir "dumpcap.err"
+                $restartCount += 1
+                try {
+                    $dumpProc = Start-CaptureDumpcap $dumpcap $iface $effectiveFilter $dumpErr $dumpOut $ringPattern
+                } catch {
+                    $dumpProc = $null
+                    continue
+                }
+                Start-Sleep -Milliseconds 800
+                try { $dumpProc.Refresh() } catch { }
+                if ($dumpProc.HasExited) {
+                    $exitCode = 0
+                    try { $exitCode = [int]$dumpProc.ExitCode } catch { }
+                    $errText = Get-DumpcapFailureText $dumpErr $dumpOut
+                    if (-not (Test-TransientDumpcapFailure $errText $exitCode)) { $fatalCount += 1 } else { $fatalCount = 0 }
+                    if ($fatalCount -ge 3) {
+                        $shortErr = ($errText -replace "\s+", " ").Trim()
+                        if ($shortErr.Length -gt 400) { $shortErr = $shortErr.Substring(0, 400) }
+                        Write-Timeline "capture.agent_failed" ([ordered]@{ reason = "dumpcap_exited"; exitCode = $exitCode; error = $shortErr; restarts = $restartCount })
+                        Write-Bad ("dumpcap failed repeatedly (exit " + $exitCode + "): " + $shortErr)
+                        return $false
+                    }
+                    $dumpProc = $null
+                    continue
+                }
+                $fatalCount = 0
+                $newPid = [int]$dumpProc.Id
+                Write-CaptureAgentState $(if ($triggered) { "post" } else { "armed" }) $dumpcap $newPid $iface $effectiveFilter $armAt $ringPattern
+                Write-Timeline "capture.restart" ([ordered]@{
+                    restartCount   = $restartCount
+                    triggered      = $triggered
+                    interface      = [string]$iface.Name
+                    interfaceIndex = [int]$iface.Index
+                    dumpcapPid     = $newPid
+                    filter         = $effectiveFilter
+                    reason         = "adapter_or_dumpcap_restarted"
+                })
+                Write-Step ("==> capture resumed on " + $iface.Name + " (restart " + $restartCount + ", dumpcap pid " + $newPid + ")")
+                continue
+            }
+            if ($triggered) {
+                if ((Get-Date) -ge $deadline) { break }
+                $left = ($deadline - (Get-Date)).TotalMilliseconds
+                $wait = if ($left -lt 500) { [int]$left } else { 500 }
+                if ($wait -lt 1) { $wait = 1 }
+                Start-Sleep -Milliseconds $wait
+            } else {
+                Start-Sleep -Milliseconds 300
+            }
         }
         $dumpExitedEarly = $false
         $dumpExitCode = 0
-        try {
-            $dumpProc.Refresh()
-            if ($dumpProc.HasExited) { $dumpExitedEarly = $true; $dumpExitCode = [int]$dumpProc.ExitCode }
-        } catch { }
-        if (-not $dumpExitedEarly) { Stop-ProcessTree -TargetPid ([int]$dumpProc.Id) }
-        Start-Sleep -Milliseconds 400
-        if (-not $dumpExitedEarly) {
-            try { $dumpProc.Refresh(); if ($dumpProc.HasExited) { $dumpExitCode = [int]$dumpProc.ExitCode } } catch { }
+        if ($dumpProc) {
+            try {
+                $dumpProc.Refresh()
+                if ($dumpProc.HasExited) { $dumpExitedEarly = $true; $dumpExitCode = [int]$dumpProc.ExitCode }
+            } catch { }
+            if (-not $dumpExitedEarly) { Stop-ProcessTree -TargetPid ([int]$dumpProc.Id) }
+            Start-Sleep -Milliseconds 400
+            if (-not $dumpExitedEarly) {
+                try { $dumpProc.Refresh(); if ($dumpProc.HasExited) { $dumpExitCode = [int]$dumpProc.ExitCode } } catch { }
+            }
         }
-        $outcome = Save-CaptureIncident -Trigger $trigger -TriggeredAt $triggeredAt -ArmAt $armAt -InterfaceInfo $iface -FilterText $effectiveFilter -Dumpcap $dumpcap -DumpExitCode $dumpExitCode -DumpExitedEarly $dumpExitedEarly -DumpErrPath $dumpErr
+        $outcome = Save-CaptureIncident -Trigger $trigger -TriggeredAt $triggeredAt -ArmAt $armAt -InterfaceInfo $iface -FilterText $effectiveFilter -Dumpcap $dumpcap -DumpExitCode $dumpExitCode -DumpExitedEarly $dumpExitedEarly -DumpErrPath $dumpErr -WorkDir $workDir -Restarts $restartCount
         if ($outcome -and $outcome.Ok) {
             $saved = $true
             return $true
@@ -766,8 +904,8 @@ function Invoke-CaptureAgent {
                 if ($curState -and [int]$curState.agentPid -eq $PID) { Remove-Item -LiteralPath $StateFile -Force -ErrorAction SilentlyContinue }
             } catch { }
         }
-        if ($saved) {
-            Remove-Item -LiteralPath $RingDir -Recurse -Force -ErrorAction SilentlyContinue
+        foreach ($dir in @($RingDir, $workDir)) {
+            if ($dir -and (Test-Path -LiteralPath $dir)) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
         }
     }
 }
@@ -896,6 +1034,10 @@ function Stop-CaptureArm {
     if (Test-Path -LiteralPath $RingDir) {
         Remove-Item -LiteralPath $RingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+    $workDir = Join-Path $CaptureDir "work"
+    if (Test-Path -LiteralPath $workDir) {
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if ($stopped) {
         Write-Ok "capture agent stopped; saved incidents were kept"
     } else {
@@ -1016,7 +1158,7 @@ function Invoke-CaptureArm {
             Write-Info ("ring     : last " + [string]$armedState.ringFiles + " files x " + [string]$armedState.ringSeconds + "s / " + [string]$armedState.preFileKb + " KB")
             Write-Info ("post     : " + [string]$armedState.postSec + "s after the next limit.detected event")
             Write-Info ("saved to : " + $CaptureDir)
-            Write-Info "run capture status to inspect; capture stop to disarm; re-arm after a reboot"
+            Write-Info "capture status to inspect; capture stop to disarm; re-arm after an incident"
             return $true
         }
     }
