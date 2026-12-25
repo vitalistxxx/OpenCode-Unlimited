@@ -460,18 +460,15 @@ PowerShell tests require Windows PowerShell 5.1 and Node on `PATH` (the Node hel
 
 ---
 
-## Credits
+## Author
 
-Originally created by [Tazmyan](https://github.com/Tazmyan). This repository continues the project with the Arman VPN rotation watcher, forensic timeline, one-shot capture and an isolated automated test suite.
+Built and maintained by [Liam9086](https://github.com/Liam9086).
 
 ---
 
 ## Issues and help
 
-Open an issue with the command you ran and the output. That is enough to start. Small pull requests are welcome.
-
-> [!TIP]
-> Faster answers in the Discord: **https://discord.gg/8RfQBJh5JZ**
+Open an issue at [github.com/Liam9086/OpenCode-Unlimited](https://github.com/Liam9086/OpenCode-Unlimited/issues) with the command you ran and the output.
 
 ---
 
@@ -483,4 +480,4 @@ Educational and research use only. Not affiliated with, endorsed by, or supporte
 - It does not modify your machine id, your registry, or any system identifier. The identity it rotates is a local file the tool owns.
 - Using it may break a provider's terms of service. That is your responsibility, and so is any consequence, including account restrictions.
 - Provided "as is", with no warranty and no liability for damage, data loss or account action. Use at your own risk.
-- Rights holder and want it gone? Open an issue and it gets removed promptly, no argument.
+- Owner: [Liam9086](https://github.com/Liam9086).
