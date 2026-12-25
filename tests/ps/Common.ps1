@@ -3,7 +3,6 @@ $ErrorActionPreference = "Stop"
 $script:TestsDir = Split-Path -Parent $PSScriptRoot
 $script:RepoRoot = Split-Path -Parent $script:TestsDir
 $script:MainScript = Join-Path $script:RepoRoot "bin\opencode-unlimited.ps1"
-$script:CaptureScript = Join-Path $script:RepoRoot "bin\limit-capture.ps1"
 $script:PluginSource = Join-Path $script:RepoRoot "plugins\unlimited-shield.js"
 $script:TestCount = 0
 $script:TestFailed = 0

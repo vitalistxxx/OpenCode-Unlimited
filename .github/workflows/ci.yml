@@ -21,7 +21,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = 0
-          $files = @("bin/opencode-unlimited.ps1", "bin/limit-capture.ps1", "install.ps1")
+          $files = @("bin/opencode-unlimited.ps1", "install.ps1")
           $files += @(Get-ChildItem -Path tests/ps -Filter *.ps1 -File | ForEach-Object { "tests/ps/" + $_.Name })
           foreach ($file in $files) {
             $errors = $null

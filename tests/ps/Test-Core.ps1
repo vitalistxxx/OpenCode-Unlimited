@@ -287,25 +287,4 @@ Run-Test "Resolve-OpenCode honors the override when set" {
     }
 }
 
-Run-Test "capture settings and path variables follow the isolated config dir" {
-    $tmp = New-TempDir "core-capture-lib"
-    try {
-        $cfg = Join-Path $tmp "config"
-        Invoke-CaptureLib -ConfigDir $cfg -Body {
-            Assert-Equal $ConfigDir $cfg
-            Assert-Equal $CaptureDir (Join-Path $cfg "limit-captures")
-            Assert-Equal $RingDir (Join-Path $cfg "limit-captures\ring")
-            Assert-Equal $StateFile (Join-Path $cfg "unlimited-capture.json")
-            Assert-Equal $TimelineFile (Join-Path $cfg "unlimited-timeline.jsonl")
-            Assert-Equal $PostSec 90
-            Assert-Equal $PreFileKb 1024
-            Assert-Equal $RingFiles 20
-            Assert-Equal $RingSeconds 30
-            Assert-Equal $SnapLen 512
-        }
-    } finally {
-        Remove-TempDirSafe $tmp
-    }
-}
-
 Complete-TestRun

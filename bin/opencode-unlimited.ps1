@@ -1817,24 +1817,12 @@ function Cmd-VpnOn {
     Write-Step ""
     Stop-WatcherDaemon
     $watcherUp = Start-WatcherDaemon
-    $captureHelper = if ($env:OPENCODE_UNLIMITED_CAPTURE_HELPER) { [string]$env:OPENCODE_UNLIMITED_CAPTURE_HELPER } else { Join-Path $script:ScriptDir "limit-capture.ps1" }
-    $captureArmed = $false
-    if (Test-Path -LiteralPath $captureHelper) {
-        try {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $captureHelper arm -ConfigDir $script:ConfigDir *> $null
-            $captureArmed = ($LASTEXITCODE -eq 0)
-        } catch {
-            $captureArmed = $false
-        }
-    }
     $auto = Install-AutoStart
     $cfg.autoStart = [bool]$auto
     Save-Config $cfg
     Write-Step ""
     if ($watcherUp) { Write-Ok "auto mode: Arman TUN + shield plugin + watcher" }
     else { Write-Warn2 "Arman TUN and shield are ready, but the watcher did not stay up" }
-    if ($captureArmed) { Write-Info "capture  : armed (one-shot for the next limit; see: opencode-unlimited capture status)" }
-    elseif (Test-Path -LiteralPath $captureHelper) { Write-Info "capture  : not armed (check: opencode-unlimited capture status)" }
     Write-Info "autostart: Startup folder launcher (no admin rights required)"
     Write-Info "each new free-limit line moves Arman in ping order, restarts the OpenCode service, and ignores lines from the old server run"
     Write-Info "timeline : all limit, VPN, script and service events go to $($script:TimelineFile)"
@@ -1846,7 +1834,6 @@ function Cmd-VpnOn {
         serviceRefreshed = [bool]$refresh
         servicePid = if ($refresh) { [int]$refresh.Pid } else { 0 }
         watcher = [bool]$watcherUp
-        captureArmed = [bool]$captureArmed
         autostart = [bool]$auto
         timeline = $script:TimelineFile
     })
@@ -2250,28 +2237,6 @@ function Cmd-Timeline {
     $slice = if ($events.Count -gt $tail) { @($events[($events.Count - $tail)..($events.Count - 1)]) } else { $events }
     Write-Step ("==> timeline (last " + $slice.Count + " of " + $events.Count + " events, " + $script:TimelineFile + ")")
     foreach ($event in $slice) { Write-Host ("  " + (Format-TimelineEvent $event)) }
-}
-
-function Cmd-Capture {
-    $helper = Join-Path $script:ScriptDir "limit-capture.ps1"
-    if (-not (Test-Path -LiteralPath $helper)) {
-        Write-Bad ("missing helper: " + $helper)
-        $script:CommandExit = 1
-        return
-    }
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $helper)
-    if ($Rest) {
-        foreach ($item in $Rest) { $argList += [string]$item }
-    }
-    $code = 0
-    try {
-        & powershell.exe @argList
-        if ($null -ne $LASTEXITCODE) { $code = [int]$LASTEXITCODE }
-    } catch {
-        Write-Bad ("capture helper failed: " + $_.Exception.Message)
-        $code = 1
-    }
-    $script:CommandExit = $code
 }
 
 function Cmd-Watch {
@@ -4092,9 +4057,6 @@ function Cmd-Help {
     Write-Info "timeline [-Tail N]   forensic timeline: limit, VPN, script and service events"
     Write-Info "timeline -Path       show the JSONL timeline file paths"
     Write-Info "timeline -Clear      delete the timeline logs"
-    Write-Info "capture              one-shot Wireshark ring capture for the next limit event"
-    Write-Info "capture status       dumpcap/Npcap readiness, armed agent, saved captures"
-    Write-Info "capture stop|list    disarm and stop the agent, or list saved incident captures"
     Write-Info "hunt                 rotate until the probe says the route is open"
     Write-Info "hunt -Country XX -Prefix a.b.c.   steer the search"
     Write-Info "hunt -NoProbe        rotate without spending a probe message"
@@ -4166,7 +4128,6 @@ try {
         "usage" { Cmd-Usage }
         "watch" { Cmd-Watch }
         "timeline" { Cmd-Timeline }
-        "capture" { Cmd-Capture }
         "hunt" { Cmd-Hunt }
         "token" { Cmd-Token }
         "status" { Cmd-Status }

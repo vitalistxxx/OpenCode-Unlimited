@@ -15,7 +15,6 @@ function Invoke-MainLib {
         "OPENCODE_UNLIMITED_ARMAN_DIR",
         "OPENCODE_UNLIMITED_ARMAN_EXE",
         "OPENCODE_UNLIMITED_OPENCODE",
-        "OPENCODE_UNLIMITED_CAPTURE_HELPER",
         "OPENCODE_UNLIMITED_TIMELINE",
         "OPENCODE_UNLIMITED_INFO_TTL",
         "HOME",
@@ -69,46 +68,3 @@ function Invoke-MainLib {
     }
 }
 
-function Invoke-CaptureLib {
-    param(
-        [Parameter(Mandatory = $true)][string]$ConfigDir,
-        [hashtable]$Env = @{},
-        [Parameter(Mandatory = $true)][scriptblock]$Body
-    )
-    $names = New-Object System.Collections.Generic.List[string]
-    foreach ($name in @(
-        "OPENCODE_UNLIMITED_CAPTURE_LIB_ONLY",
-        "OPENCODE_UNLIMITED_CONFIG_DIR",
-        "OPENCODE_UNLIMITED_DUMPCAP",
-        "OPENCODE_UNLIMITED_MERGECAP",
-        "OPENCODE_UNLIMITED_TIMELINE",
-        "OPENCODE_UNLIMITED_FAKE_DUMPCAP_CTL",
-        "OPENCODE_UNLIMITED_CAPTURE_ACTIVE_ADAPTERS"
-    )) {
-        if (-not $names.Contains($name)) { $names.Add($name) }
-    }
-    foreach ($key in $Env.Keys) {
-        if (-not $names.Contains([string]$key)) { $names.Add([string]$key) }
-    }
-    $saved = @{}
-    foreach ($name in $names) {
-        $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
-    }
-    try {
-        [Environment]::SetEnvironmentVariable("OPENCODE_UNLIMITED_CAPTURE_LIB_ONLY", "1", "Process")
-        [Environment]::SetEnvironmentVariable("OPENCODE_UNLIMITED_TIMELINE", "1", "Process")
-        foreach ($key in $Env.Keys) {
-            if ($null -eq $Env[$key]) {
-                [Environment]::SetEnvironmentVariable([string]$key, $null, "Process")
-            } else {
-                [Environment]::SetEnvironmentVariable([string]$key, [string]$Env[$key], "Process")
-            }
-        }
-        . $script:CaptureScript -ConfigDir $ConfigDir
-        & $Body
-    } finally {
-        foreach ($name in $names) {
-            [Environment]::SetEnvironmentVariable($name, $saved[$name], "Process")
-        }
-    }
-}

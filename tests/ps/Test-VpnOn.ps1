@@ -5,51 +5,28 @@ $ErrorActionPreference = "Stop"
 
 $mock = Start-MockArman -Token "test-token"
 $tokenDir = New-MockTokenDir "test-token"
-$helperDir = New-TempDir "vpn-helper"
 
-$helperOk = Join-Path $helperDir "fake-capture-ok.ps1"
-[System.IO.File]::WriteAllText($helperOk, @'
-param([Parameter(Position = 0)][string]$Action = "arm", [string]$ConfigDir = "")
-$log = $env:OPENCODE_UNLIMITED_FAKE_CAPTURE_LOG
-if ($log) {
-    $line = $Action + "|" + $ConfigDir + "`n"
-    [System.IO.File]::AppendAllText($log, $line, (New-Object System.Text.UTF8Encoding($false)))
-}
-Write-Output ("fake capture " + $Action)
-exit 0
-'@, (New-Object System.Text.UTF8Encoding($false)))
-
-$helperFail = Join-Path $helperDir "fake-capture-fail.ps1"
-[System.IO.File]::WriteAllText($helperFail, @'
-param([Parameter(Position = 0)][string]$Action = "arm", [string]$ConfigDir = "")
-Write-Output "fake capture failure"
-exit 1
-'@, (New-Object System.Text.UTF8Encoding($false)))
-
-function New-VpnOnEnv([string]$Api = $mock.Url, [string]$CaptureHelper = $helperOk, [string]$CaptureLog = "") {
+function New-VpnOnEnv([string]$Api = $mock.Url) {
     $env = @{
         OPENCODE_UNLIMITED_ARMAN_API = $Api
         OPENCODE_UNLIMITED_ARMAN_DIR = $tokenDir
         OPENCODE_UNLIMITED_TRACE_URL = ($Api + "/trace")
         OPENCODE_UNLIMITED_ARMAN_EXE = "C:\nonexistent\arman-vpn.exe"
         OPENCODE_UNLIMITED_OPENCODE = "C:\nonexistent\opencode.cmd"
-        OPENCODE_UNLIMITED_CAPTURE_HELPER = $CaptureHelper
     }
-    if ($CaptureLog) { $env["OPENCODE_UNLIMITED_FAKE_CAPTURE_LOG"] = $CaptureLog }
     return $env
 }
 
 try {
     Write-TestSuite "vpn on: orchestration with mock Arman"
 
-    Run-Test "vpn on enables TUN, saves Arman config, installs shield, starts watcher and arms capture" {
+    Run-Test "vpn on enables TUN, saves Arman config, installs shield and starts watcher" {
         $tmp = New-TempDir "vpnon-ok"
         try {
             Reset-MockArman $mock
             Set-MockArman $mock @{ switchDelayMs = 60 } | Out-Null
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
-            $captureLog = Join-Path $tmp "capture.log"
             Write-JsonFile (Join-Path $cfg "unlimited.json") ([ordered]@{
                 model = "keep-model"
                 proxy = "http://127.0.0.1:9"
@@ -58,7 +35,7 @@ try {
                 autoMode = $false
                 customKey = "kept"
             })
-            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-VpnOnEnv -CaptureLog $captureLog) -Body {
+            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-VpnOnEnv) -Body {
                 $calls = New-Object System.Collections.ArrayList
                 function Stop-Bridge { [void]$calls.Add("stop-bridge") }
                 function Clear-ServiceProxyEnv { [void]$calls.Add("clear-proxy"); return $true }
@@ -74,7 +51,6 @@ try {
                 Assert-Contains $out "ping order: DE 20ms  NL 25ms  BG 30ms  FR 40ms"
                 Assert-Contains $out "on limit  : moves to DE Germany  [20 ms]"
                 Assert-Contains $out "auto mode: Arman TUN + shield plugin + watcher"
-                Assert-Contains $out "capture  : armed (one-shot for the next limit; see: opencode-unlimited capture status)"
                 Assert-Contains $out "shield loaded: plugin 2.0.2 in opencode 9.9.9"
                 Assert-Contains $out "autostart: Startup folder launcher (no admin rights required)"
                 Assert-ArrayEqual @($calls) @("stop-bridge", "clear-proxy", "restart", "plugin-live", "stop-watcher", "start-watcher", "autostart")
@@ -90,15 +66,12 @@ try {
             Assert-FileExists (Join-Path $cfg "plugins\unlimited-shield\index.js")
             $globalCfg = Read-JsonFile (Join-Path $cfg "opencode.json")
             Assert-ArrayEqual @($globalCfg.plugins) @("./plugins/unlimited-shield")
-            $capture = [System.IO.File]::ReadAllText($captureLog).Trim()
-            Assert-Contains $capture ("arm|" + $cfg)
             $done = @(Find-TimelineEvents (Join-Path $cfg "unlimited-timeline.jsonl") "vpn.on.done")
             Assert-Equal $done.Count 1
             Assert-Equal $done[0].data.selection "BG"
             Assert-Equal $done[0].data.serviceRefreshed $true
             Assert-Equal ([int]$done[0].data.servicePid) 200
             Assert-Equal $done[0].data.watcher $true
-            Assert-Equal $done[0].data.captureArmed $true
             Assert-Equal $done[0].data.autostart $true
             Assert-Equal $done[0].data.timeline (Join-Path $cfg "unlimited-timeline.jsonl")
         } finally {
@@ -120,7 +93,7 @@ try {
             } | Out-Null
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
-            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-VpnOnEnv -CaptureHelper $helperFail) -Body {
+            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-VpnOnEnv) -Body {
                 function Stop-Bridge { }
                 function Restart-Service { param([int]$WaitSec = 25) return $null }
                 function Test-PluginLive { return $null }
@@ -135,7 +108,6 @@ try {
                 Assert-Contains $out "opencode service did not confirm a fresh process"
                 Assert-Contains $out "shield installed and listed, but OpenCode has not reported a fresh load"
                 Assert-Contains $out "Arman TUN and shield are ready, but the watcher did not stay up"
-                Assert-Contains $out "capture  : not armed (check: opencode-unlimited capture status)"
             }
             $state = Get-MockArmanState $mock
             Assert-Equal @($state.requests | Where-Object { $_.path -eq "/api/power" }).Count 1
@@ -144,7 +116,6 @@ try {
             Assert-Equal $done[0].data.serviceRefreshed $false
             Assert-Equal ([int]$done[0].data.servicePid) 0
             Assert-Equal $done[0].data.watcher $false
-            Assert-Equal $done[0].data.captureArmed $false
             Assert-Equal $done[0].data.autostart $false
             $saved = Read-JsonFile (Join-Path $cfg "unlimited.json")
             Assert-Equal $saved.egressProvider "arman"
@@ -204,7 +175,6 @@ try {
 } finally {
     Stop-MockArman $mock
     Remove-TempDirSafe $tokenDir
-    Remove-TempDirSafe $helperDir
 }
 
 Complete-TestRun

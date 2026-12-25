@@ -44,8 +44,7 @@ $suites = @(
     "Test-Core.ps1",
     "Test-Arman.ps1",
     "Test-Watch.ps1",
-    "Test-VpnOn.ps1",
-    "Test-Capture.ps1"
+    "Test-VpnOn.ps1"
 )
 foreach ($suite in $suites) {
     if ($Only -and ($suite -notlike ("*" + $Only + "*"))) { continue }
