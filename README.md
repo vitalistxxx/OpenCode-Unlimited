@@ -22,7 +22,7 @@ opencode-unlimited reset "/path/to/project"
 ### macOS / Linux
 
 ```bash
-git clone https://github.com/Liam9086/OpenCode-Unlimited.git
+git clone https://github.com/vitalistxxx/OpenCode-Unlimited.git
 cd OpenCode-Unlimited
 chmod +x install.sh
 ./install.sh
@@ -31,7 +31,7 @@ chmod +x install.sh
 ### Windows
 
 ```powershell
-git clone https://github.com/Liam9086/OpenCode-Unlimited.git
+git clone https://github.com/vitalistxxx/OpenCode-Unlimited.git
 cd OpenCode-Unlimited
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -431,13 +431,13 @@ PowerShell tests require Windows PowerShell 5.1 and Node on `PATH` (the Node hel
 
 ## Author
 
-Built and maintained by [Liam9086](https://github.com/Liam9086).
+Built and maintained by [vitalistxxx](https://github.com/vitalistxxx).
 
 ---
 
 ## Issues and help
 
-Open an issue at [github.com/Liam9086/OpenCode-Unlimited](https://github.com/Liam9086/OpenCode-Unlimited/issues) with the command you ran and the output.
+Open an issue at [github.com/vitalistxxx/OpenCode-Unlimited](https://github.com/vitalistxxx/OpenCode-Unlimited/issues) with the command you ran and the output.
 
 ---
 
@@ -449,4 +449,4 @@ Educational and research use only. Not affiliated with, endorsed by, or supporte
 - It does not modify your machine id, your registry, or any system identifier. The identity it rotates is a local file the tool owns.
 - Using it may break a provider's terms of service. That is your responsibility, and so is any consequence, including account restrictions.
 - Provided "as is", with no warranty and no liability for damage, data loss or account action. Use at your own risk.
-- Owner: [Liam9086](https://github.com/Liam9086).
+- Owner: [vitalistxxx](https://github.com/vitalistxxx).

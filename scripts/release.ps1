@@ -26,14 +26,14 @@ Write-Host "sha256   : $hash"
 $manifest = [ordered]@{
     version     = $version
     description = "Gets you past OpenCode's free message limit, and tells you when it's back."
-    homepage    = "https://github.com/Liam9086/OpenCode-Unlimited"
-    url         = "https://github.com/Liam9086/OpenCode-Unlimited/releases/download/v$version/OpenCode-Unlimited-$version.zip"
+    homepage    = "https://github.com/vitalistxxx/OpenCode-Unlimited"
+    url         = "https://github.com/vitalistxxx/OpenCode-Unlimited/releases/download/v$version/OpenCode-Unlimited-$version.zip"
     hash        = $hash
     bin         = ,@("opencode-unlimited.cmd", "opencode-unlimited")
     depends     = "nodejs"
     checkver    = "github"
     autoupdate  = @{
-        url = "https://github.com/Liam9086/OpenCode-Unlimited/releases/download/v`$version/OpenCode-Unlimited-`$version.zip"
+        url = "https://github.com/vitalistxxx/OpenCode-Unlimited/releases/download/v`$version/OpenCode-Unlimited-`$version.zip"
     }
 }
 
