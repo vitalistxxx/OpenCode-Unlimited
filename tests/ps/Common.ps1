@@ -187,7 +187,8 @@ function Find-TimelineEvents([string]$Path, [string]$Kind) {
 }
 
 function Capture-Output([scriptblock]$Body) {
-    return (& $Body 6>&1 | Out-String)
+    # -Width keeps Out-String from wrapping long paths in narrow non-interactive hosts (CI runners).
+    return (& $Body 6>&1 | Out-String -Width 4096)
 }
 
 function Complete-TestRun {
