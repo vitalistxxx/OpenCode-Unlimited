@@ -155,6 +155,64 @@ try {
         }
     }
 
+    Run-Test "watch tolerates a malformed timestamp in a limit line" {
+        $tmp = New-TempDir "watch-bad-stamp"
+        try {
+            $cfg = Join-Path $tmp "config"
+            $data = Join-Path $tmp "data"
+            $userHome = Join-Path $tmp "home"
+            $logFile = New-LogFile $userHome
+            [System.IO.File]::AppendAllText($logFile, "timestamp=not-a-date level=ERROR message=`"free usage limit reached`" run=badc0de`n", (New-Object System.Text.UTF8Encoding($false)))
+            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
+                $Rest = @("-All")
+                $out = Capture-Output { Cmd-Watch }
+                Assert-Contains $out "limit at not-a-date"
+                Assert-Contains $out "run=badc0de"
+                Assert-Equal @(Find-TimelineEvents $script:TimelineFile "limit.detected").Count 1
+            }
+        } finally {
+            Remove-TempDirSafe $tmp
+        }
+    }
+
+    Run-Test "watch -follow retries while the log is missing and logs recovery" {
+        $tmp = New-TempDir "watch-follow-retry"
+        try {
+            $cfg = Join-Path $tmp "config"
+            $data = Join-Path $tmp "data"
+            $userHome = Join-Path $tmp "home"
+            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
+                $global:OcuRetryCalls = 0
+                function Invoke-NodeHelper {
+                    param([string]$Helper, [string[]]$HelperArgs)
+                    $global:OcuRetryCalls += 1
+                    if ($global:OcuRetryCalls -eq 1) {
+                        return '{"error":"no log file","file":"","from":0,"offset":0,"size":0,"events":[],"counts":{"rotate":0,"ask":0,"noop":0}}'
+                    }
+                    return '{"file":"C:/fake/opencode.log","from":0,"offset":10,"size":10,"events":[],"counts":{"rotate":0,"ask":0,"noop":0}}'
+                }
+                function Start-Sleep {
+                    param([int]$Seconds)
+                    if ($global:OcuRetryCalls -ge 2) { throw "stop-test-loop" }
+                }
+                $Rest = @("-Follow")
+                $caught = ""
+                try { Capture-Output { Cmd-Watch } | Out-Null } catch { $caught = [string]$_.Exception.Message }
+                if ($caught -ne "stop-test-loop") { throw ("unexpected watcher failure: " + $caught) }
+                Assert-Equal $script:CommandExit 0
+                $failed = @(Find-TimelineEvents $script:TimelineFile "watch.scan_failed")
+                Assert-Equal $failed.Count 1
+                Assert-Equal $failed[0].data.follow $true
+                Assert-Contains ([string]$failed[0].data.detail) "no opencode log found"
+                Assert-Equal @(Find-TimelineEvents $script:TimelineFile "watch.recovered").Count 1
+                Assert-Equal @(Find-TimelineEvents $script:TimelineFile "watch.start").Count 1
+            }
+        } finally {
+            Remove-Variable OcuRetryCalls -Scope Global -ErrorAction SilentlyContinue
+            Remove-TempDirSafe $tmp
+        }
+    }
+
     Write-TestSuite "watch: Cmd-Watch -auto against mock Arman"
 
     Run-Test "watch -auto rotates Arman, refreshes service and sets the stale run" {

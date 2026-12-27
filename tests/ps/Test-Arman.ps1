@@ -281,6 +281,18 @@ try {
             Assert-Equal ([int]$state.pingCalls) 1
 
             Reset-MockArman $mock
+            Set-MockArman $mock @{ locations = @(
+                @{ code = "BG"; name = "Bulgaria"; ping_ms = "n/a" },
+                @{ code = "DE"; name = "Germany"; ping_ms = 20 }
+            ) } | Out-Null
+            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
+                $loc = Update-ArmanLocations -MaxAgeSeconds 300
+                Assert-NotNull $loc
+            }
+            $state = Get-MockArmanState $mock
+            Assert-Equal ([int]$state.pingCalls) 1
+
+            Reset-MockArman $mock
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
                 $loc = Update-ArmanLocations -RefreshPing
                 Assert-NotNull $loc
@@ -399,6 +411,11 @@ try {
                 $reset = Get-VpnState
                 Assert-Equal $reset.lastCode ""
                 Assert-Equal @($reset.gate).Count 0
+
+                [System.IO.File]::WriteAllText($script:VpnStateFile, '{"lastCode":"FR","gate":[5,"bad",null,-2,"7"]}', (New-Object System.Text.UTF8Encoding($false)))
+                $mixed = Get-VpnState
+                Assert-Equal $mixed.lastCode "FR"
+                Assert-ArrayEqual @($mixed.gate) @("5", "7")
             }
         } finally {
             Remove-TempDirSafe $tmp

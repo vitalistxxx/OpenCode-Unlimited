@@ -55,6 +55,7 @@ try {
                 Assert-Equal $done[0].data.autostart $true
                 Assert-Equal $done[0].data.timeline $script:TimelineFile
                 Assert-True ($null -eq $done[0].data.PSObject.Properties["shield"])
+                Assert-Equal $script:CommandExit 0
             }
             Assert-PathMissing (Join-Path $cfg "unlimited.json")
             Assert-PathMissing (Join-Path $cfg "plugins")
@@ -96,6 +97,7 @@ try {
                 Assert-Equal ([int]$done[0].data.servicePid) 0
                 Assert-Equal $done[0].data.watcher $false
                 Assert-Equal $done[0].data.autostart $false
+                Assert-Equal $script:CommandExit 1
             }
             $state = Get-MockArmanState $mock
             Assert-Equal @($state.requests | Where-Object { $_.path -eq "/api/power" }).Count 1
@@ -123,6 +125,7 @@ try {
                 Assert-Contains $out "install/open Arman VPN once, set TUN mode, then rerun: opencode-unlimited vpn on"
                 Assert-ArrayEqual @($calls) @("start")
                 Assert-Equal @(Find-TimelineEvents $script:TimelineFile "vpn.on.done").Count 0
+                Assert-Equal $script:CommandExit 1
             }
             Assert-PathMissing (Join-Path $cfg "unlimited.json")
         } finally {
@@ -145,9 +148,33 @@ try {
                 $out = Capture-Output { Cmd-VpnOn }
                 Assert-Contains $out "Arman VPN did not reach the running TUN state"
                 Assert-Contains $out "make sure Arman is set to TUN mode, then rerun: opencode-unlimited vpn on"
+                Assert-Equal $script:CommandExit 1
             }
             Assert-PathMissing (Join-Path $cfg "unlimited.json")
             Assert-Equal @(Find-TimelineEvents (Join-Path $cfg "unlimited-timeline.jsonl") "vpn.on.done").Count 0
+        } finally {
+            Remove-TempDirSafe $tmp
+        }
+    }
+
+    Run-Test "vpn on warns when stale service proxy env cannot be cleared" {
+        $tmp = New-TempDir "vpnon-proxy-stuck"
+        try {
+            Reset-MockArman $mock
+            $cfg = Join-Path $tmp "config"
+            $data = Join-Path $tmp "data"
+            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-VpnOnEnv) -Body {
+                function Test-ServiceProxyEnv { return $true }
+                function Clear-ServiceProxyEnv { return $false }
+                function Restart-Service { param([int]$WaitSec = 25) return [pscustomobject]@{ PreviousPid = 100; Pid = 200; Version = "9.9.9"; Url = ""; Changed = $true } }
+                function Stop-WatcherDaemon { }
+                function Start-WatcherDaemon { return $true }
+                function Install-AutoStart { return $true }
+                $out = Capture-Output { Cmd-VpnOn }
+                Assert-Contains $out "opencode service proxy env is still set"
+                Assert-NotContains $out "opencode service proxy cleared"
+                Assert-Equal $script:CommandExit 1
+            }
         } finally {
             Remove-TempDirSafe $tmp
         }

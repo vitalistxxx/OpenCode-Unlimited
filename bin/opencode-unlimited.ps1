@@ -29,6 +29,7 @@ $script:VpnStateFile = Join-Path $script:ConfigDir "unlimited-vpn.json"
 $script:TraceUrl = if ($env:OPENCODE_UNLIMITED_TRACE_URL) { [string]$env:OPENCODE_UNLIMITED_TRACE_URL } else { "https://cloudflare.com/cdn-cgi/trace" }
 $script:ArmanApi = if ($env:OPENCODE_UNLIMITED_ARMAN_API) { ([string]$env:OPENCODE_UNLIMITED_ARMAN_API).TrimEnd("/") } else { "http://127.0.0.1:10820" }
 $script:ToolVersion = "2.0.0"
+$script:CommandExit = 0
 
 $script:ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Definition }
 $script:Root = Split-Path -Parent $script:ScriptDir
@@ -379,7 +380,7 @@ function Clear-ServiceProxyEnv {
     foreach ($name in $names) {
         Set-ServiceEnv $name ""
     }
-    return $true
+    return (-not (Test-ServiceProxyEnv))
 }
 
 # ---------------------------------------------------------------- Arman VPN
@@ -559,7 +560,7 @@ function Update-ArmanLocations([switch]$RefreshPing, [int]$MaxAgeSeconds = 300) 
             } catch { $stale = $true }
         }
         if ($stale) { $needPing = $true }
-        $missing = @($loc.locations | Where-Object { ([string]$_.code) -match '^[A-Z]{2}$' -and ($null -eq $_.ping_ms -or [int]$_.ping_ms -le 0) })
+        $missing = @($loc.locations | Where-Object { ([string]$_.code) -match '^[A-Z]{2}$' -and (Get-ArmanPingValue $_) -le 0 })
         if ($missing.Count -gt 0) { $needPing = $true }
     }
     if ($needPing) {
@@ -605,7 +606,14 @@ function Get-VpnState {
             $prop = $saved.PSObject.Properties[$name]
             if ($prop -and $null -ne $prop.Value) { $state[$name] = [string]$prop.Value }
         }
-        if ($saved.gate) { $state.gate = @($saved.gate | ForEach-Object { [long]$_ }) }
+        if ($saved.gate) {
+            $gate = @()
+            foreach ($item in @($saved.gate)) {
+                $stamp = [long]0
+                if ([long]::TryParse([string]$item, [ref]$stamp) -and $stamp -gt 0) { $gate += $stamp }
+            }
+            $state.gate = $gate
+        }
     }
     return [pscustomobject]$state
 }
@@ -904,6 +912,7 @@ function Cmd-VpnOn {
             Write-Bad "Arman VPN did not reach the running TUN state"
             Write-Info "make sure Arman is set to TUN mode, then rerun: opencode-unlimited vpn on"
         }
+        $script:CommandExit = 1
         return
     }
     $code = [string]$status.selection
@@ -913,8 +922,12 @@ function Cmd-VpnOn {
     Write-Ok ("Arman TUN on: " + $code + "  " + $shown)
 
     if (Test-ServiceProxyEnv) {
-        Clear-ServiceProxyEnv | Out-Null
-        Write-Info "opencode service proxy cleared; Arman TUN carries the traffic"
+        if (Clear-ServiceProxyEnv) {
+            Write-Info "opencode service proxy cleared; Arman TUN carries the traffic"
+        } else {
+            $script:CommandExit = 1
+            Write-Warn2 "opencode service proxy env is still set; check: opencode service get"
+        }
     } else {
         Write-Info "service proxy: direct (Arman TUN carries the traffic)"
     }
@@ -957,6 +970,7 @@ function Cmd-VpnOn {
         autostart = [bool]$auto
         timeline = $script:TimelineFile
     })
+    if (-not $refresh -or -not $watcherUp -or -not $auto) { $script:CommandExit = 1 }
 }
 
 function Cmd-Vpn {
@@ -985,9 +999,11 @@ function Cmd-Vpn {
                     Write-Warn2 "OpenCode service did not confirm a fresh process; restart OpenCode or rerun: opencode-unlimited vpn next"
                 }
             } else {
+                $script:CommandExit = 1
                 Write-Bad "could not rotate Arman VPN"
                 Write-Info "check: opencode-unlimited vpn status (Arman must be open and in TUN mode)"
             }
+            if ($result -and -not $result.ServiceRefreshed -and -not $noRefresh) { $script:CommandExit = 1 }
         }
         "list" {
             $refresh = $Rest -contains "-Ping" -or $Rest -contains "--ping"
@@ -996,6 +1012,7 @@ function Cmd-Vpn {
         "ping" { Show-ArmanLocations -RefreshPing }
         "status" { Show-VpnStatus }
         default {
+            $script:CommandExit = 1
             Write-Bad ("unknown vpn action: " + $sub)
             Write-Info "actions: status, list [-Ping], ping, next [-Ping] [-NoRefresh] [-Tries N], on (same as auto)"
         }
@@ -1009,9 +1026,9 @@ function Get-RestFlag([string[]]$Names, [string]$Default) {
     return $Default
 }
 
-function Get-RestInt([string[]]$Names, [int]$Default) {
+function Get-RestInt([string[]]$Names, [int]$Default, [int]$Min = 1) {
     $value = 0
-    if ([int]::TryParse((Get-RestFlag $Names ""), [ref]$value)) { return $value }
+    if ([int]::TryParse((Get-RestFlag $Names ""), [ref]$value) -and $value -ge $Min) { return $value }
     return $Default
 }
 
@@ -1068,25 +1085,67 @@ function Remove-StaleInstalls {
     Write-Ok ("removed stale path entries: " + ($stale -join ", "))
 }
 
+function Format-EventTime([string]$At) {
+    if ($At) {
+        try {
+            $local = ([DateTime]$At).ToLocalTime()
+            if ($local.Date -eq (Get-Date).Date) { return $local.ToString("HH:mm:ss") }
+            return $local.ToString("MM-dd HH:mm")
+        } catch {
+            return $At
+        }
+    }
+    return (Get-Date).ToString("HH:mm:ss")
+}
+
 function Cmd-Watch {
     $follow = $Rest -contains "-Follow" -or $Rest -contains "--follow" -or $Rest -contains "-f"
     $auto = $Rest -contains "-Auto" -or $Rest -contains "--auto"
     $all = $Rest -contains "-All" -or $Rest -contains "--all"
     $helper = Join-Path $script:Root "lib\log-watch.js"
-    if (-not (Test-Path $helper)) { Write-Bad ("missing helper: " + $helper); return }
+    if (-not (Test-Path $helper)) {
+        $script:CommandExit = 1
+        Write-Bad ("missing helper: " + $helper)
+        return
+    }
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        $script:CommandExit = 1
+        Write-Bad "node was not found on PATH (the log watcher needs Node.js)"
+        return
+    }
     Write-Step "==> free limit watcher"
     $scanArgs = @("scan")
     if ($all) { $scanArgs += "--reset" }
     $first = $true
     $staleRun = ""
     $staleRunAt = [DateTime]::MinValue
+    $lastScanFailure = ""
     while ($true) {
         $scan = $null
         try { $scan = (Invoke-NodeHelper $helper $scanArgs) | ConvertFrom-Json } catch { $scan = $null }
         if (-not $scan -or -not $scan.file) {
-            Write-Timeline "watch.scan_failed" ([ordered]@{ follow = $follow; auto = $auto })
-            Write-Bad "no opencode log found, start opencode once"
-            return
+            $detail = "no opencode log found, start opencode once"
+            if ($scan -and $scan.error -and [string]$scan.error -ne "no log file") {
+                $detail = "log scan failed: " + [string]$scan.error
+            }
+            if (-not $follow) {
+                Write-Timeline "watch.scan_failed" ([ordered]@{ follow = $follow; auto = $auto })
+                Write-Bad $detail
+                $script:CommandExit = 1
+                return
+            }
+            if ($lastScanFailure -ne $detail) {
+                Write-Timeline "watch.scan_failed" ([ordered]@{ follow = $follow; auto = $auto; detail = $detail })
+                Write-Warn2 ($detail + "; retrying")
+                $lastScanFailure = $detail
+            }
+            Start-Sleep -Seconds 2
+            continue
+        }
+        if ($lastScanFailure) {
+            Write-Timeline "watch.recovered" ([ordered]@{ log = [string]$scan.file })
+            Write-Info ("log available again: " + [string]$scan.file)
+            $lastScanFailure = ""
         }
         $events = @($scan.events)
         if ($first) {
@@ -1137,8 +1196,7 @@ function Cmd-Watch {
             $staleRun = ""
         }
         foreach ($event in $events) {
-            $local = if ($event.at) { ([DateTime]$event.at).ToLocalTime() } else { Get-Date }
-            $when = if ($local.Date -eq (Get-Date).Date) { $local.ToString("HH:mm:ss") } else { $local.ToString("MM-dd HH:mm") }
+            $when = Format-EventTime ([string]$event.at)
             $label = if ($event.message) { $event.message } else { "error" }
             $reasonText = if ($event.reason) { "  [" + $event.reason + "]" } else { "" }
             if ($event.kind -eq "rotate") {
@@ -1215,12 +1273,20 @@ function Cmd-Watch {
     }
 }
 
+function Test-WatcherCommandLine {
+    param([string]$CommandLine, [string]$Entry = "")
+    if (-not $CommandLine) { return $false }
+    if (-not $Entry) { $Entry = Join-Path $script:ScriptDir "opencode-unlimited.ps1" }
+    if ($CommandLine -notmatch ('(?i)-File\s+"?' + [regex]::Escape($Entry) + '"?\s+watch(?=\s|$)')) { return $false }
+    if ($CommandLine -notmatch '(?i)(?:^|\s)(?:-follow|--follow|-f)(?=\s|$)') { return $false }
+    if ($CommandLine -notmatch '(?i)(?:^|\s)(?:-auto|--auto)(?=\s|$)') { return $false }
+    return $true
+}
+
 function Get-WatcherProcesses {
-    $entry = Join-Path $script:ScriptDir "opencode-unlimited.ps1"
-    $pattern = '(?i)-File\s+"?' + [regex]::Escape($entry) + '"?\s+watch\b[^"\r\n]*(?:-follow|--follow|-f)\b[^"\r\n]*(?:-auto|--auto)\b'
     try {
         return @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop | Where-Object {
-            $_.CommandLine -and ($_.CommandLine -match $pattern)
+            Test-WatcherCommandLine -CommandLine ([string]$_.CommandLine)
         })
     } catch {
         return @()
@@ -1254,7 +1320,12 @@ function Start-WatcherDaemon {
         Write-Warn2 ("watcher entry not found: " + $entry)
         return $false
     }
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $entry, "watch", "-follow", "-auto")
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        Write-Timeline "watcher.start_failed" ([ordered]@{ reason = "node_missing" })
+        Write-Warn2 "watcher needs Node.js on PATH"
+        return $false
+    }
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"' + $entry + '"'), "watch", "-follow", "-auto")
     $logHelper = Join-Path $script:Root "lib\log-watch.js"
     if (Test-Path $logHelper) { Invoke-NodeHelper $logHelper @("reset") | Out-Null }
     $errFile = $script:WatchLogFile + ".err"
@@ -1346,21 +1417,25 @@ function Cmd-Off {
     Stop-WatcherDaemon
     Remove-AutoStart
     $hadProxy = Test-ServiceProxyEnv
+    $cleared = $false
     if ($hadProxy) {
-        Clear-ServiceProxyEnv | Out-Null
+        $cleared = Clear-ServiceProxyEnv
         Restart-Service
     }
     Write-Step ""
     $tunOn = [bool](Test-ArmanTunActive)
-    if ($hadProxy) { Write-Ok "watcher stopped, autostart removed, opencode proxy cleared" }
-    else { Write-Ok "watcher stopped, autostart removed" }
+    if ($hadProxy -and $cleared) { Write-Ok "watcher stopped, autostart removed, opencode proxy cleared" }
+    elseif ($hadProxy) {
+        $script:CommandExit = 1
+        Write-Warn2 "watcher stopped, autostart removed, but the opencode service proxy env is still set"
+    } else { Write-Ok "watcher stopped, autostart removed" }
     if ($tunOn) {
         Write-Info "Arman TUN is still on; turn the proxy off in Arman for direct egress"
     } else {
         Write-Info "egress is direct (Arman TUN is off)"
     }
     Write-Info "sessions, messages and Arman VPN were not touched"
-    Write-Timeline "off.done" ([ordered]@{ armanTun = $tunOn; proxyWasSet = [bool]$hadProxy })
+    Write-Timeline "off.done" ([ordered]@{ armanTun = $tunOn; proxyWasSet = [bool]$hadProxy; proxyCleared = [bool]$cleared })
 }
 
 function Remove-LegacyConfigEntries {
@@ -1421,7 +1496,14 @@ function Cmd-Uninstall {
         (Join-Path $script:ConfigDir "unlimited-egress.json"),
         (Join-Path $script:ConfigDir "unlimited-identity.json"),
         (Join-Path $script:ConfigDir "unlimited-proxy-health.json"),
-        (Join-Path $script:ConfigDir "unlimited-watch.json")
+        $script:VpnStateFile,
+        (Join-Path $script:ConfigDir "unlimited-watch.json"),
+        $script:WatchPidFile,
+        $script:WatchLogFile,
+        ($script:WatchLogFile + ".prev"),
+        ($script:WatchLogFile + ".err"),
+        $script:TimelineFile,
+        $script:TimelinePrevFile
     )
     $removed = 0
     foreach ($file in $legacyFiles) {
@@ -1444,8 +1526,11 @@ function Cmd-Uninstall {
 
     Remove-LegacyConfigEntries
     if (Test-ServiceProxyEnv) {
-        Clear-ServiceProxyEnv | Out-Null
-        Write-Ok "service proxy cleared"
+        if (Clear-ServiceProxyEnv) { Write-Ok "service proxy cleared" }
+        else {
+            $script:CommandExit = 1
+            Write-Warn2 "service proxy env is still set; check: opencode service get"
+        }
     }
     Write-Info ("repo and PATH entry kept, delete manually if you want: " + $script:Root)
 }
@@ -1480,7 +1565,7 @@ function Cmd-Help {
     Write-Info "watch -follow -auto  rotate Arman when a limit line lands"
     Write-Info "off                  stop watcher, remove autostart, clear service proxy env"
     Write-Info "install              add this folder to user PATH"
-    Write-Info "uninstall            remove legacy plugin, slash commands, watcher, autostart, state"
+    Write-Info "uninstall            remove plugin, slash commands, watcher, autostart, state, logs"
     Write-Info "version              tool version plus the detected opencode version"
     Write-Info "help                 this text"
 }
@@ -1493,7 +1578,6 @@ if ($cliCommand -eq "help" -and $Rest -and $Rest.Count -ge 1) {
     if ($firstArg -eq "--version" -or $firstArg -eq "-version") { $cliCommand = "version" }
     elseif ($firstArg -eq "--help" -or $firstArg -eq "-help") { $cliCommand = "help" }
 }
-$script:CommandExit = 0
 $cliStarted = Get-Date
 $cliArgs = @()
 if ($Rest) { foreach ($arg in $Rest) { if ($null -ne $arg) { $cliArgs += [string]$arg } } }
@@ -1518,7 +1602,11 @@ try {
         "off" { Cmd-Off }
         "vpn" { Cmd-Vpn }
         "uninstall" { Cmd-Uninstall }
-        default { Cmd-Help }
+        "help" { Cmd-Help }
+        default {
+            $script:CommandExit = 1
+            Cmd-Help
+        }
     }
 } finally {
     Write-Timeline "cli.end" ([ordered]@{

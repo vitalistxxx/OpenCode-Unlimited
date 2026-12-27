@@ -47,7 +47,7 @@ Open a new terminal afterwards so `opencode-unlimited` is on `PATH`.
 | `opencode-unlimited watch [-follow] [-auto] [-all]` | Scan the OpenCode log for free-limit lines. `-follow` keeps tailing; `-auto` rotates Arman and restarts OpenCode on a new limit line; `-all` rescans the whole file |
 | `opencode-unlimited off` | Stop the watcher, remove Startup autostart, clear stale service proxy env (Arman VPN is left as it is) |
 | `opencode-unlimited install` | Add this folder's `bin` to user PATH and remove stale path entries |
-| `opencode-unlimited uninstall` | Stop watcher, remove autostart, delete legacy plugin/state files and config entries, clear service proxy env |
+| `opencode-unlimited uninstall` | Stop watcher, remove autostart, delete plugin/state/log files and config entries, clear service proxy env |
 | `opencode-unlimited version` (or `--version`) | Tool version and detected OpenCode version |
 | `opencode-unlimited help` | List commands |
 

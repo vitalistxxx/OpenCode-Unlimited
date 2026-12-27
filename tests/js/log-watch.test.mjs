@@ -69,13 +69,18 @@ test("latestLog selects the newest .log file and ignores other extensions", () =
     const older = join(dir, "older.log");
     const newest = join(dir, "newest.log");
     const ignored = join(dir, "newest.txt");
+    const dirDecoy = join(dir, "decoy.log");
     writeFileSync(older, line("2026-01-01T00:00:00.000Z", "ERROR", "free usage limit", "aa"), "utf8");
     writeFileSync(newest, line("2026-01-02T00:00:00.000Z", "ERROR", "free usage limit", "bb"), "utf8");
     writeFileSync(ignored, line("2026-01-03T00:00:00.000Z", "ERROR", "free usage limit", "cc"), "utf8");
+    mkdirSync(dirDecoy);
     const past = new Date(Date.now() - 60000);
     const future = new Date(Date.now() + 60000);
+    const later = new Date(Date.now() + 120000);
     utimesSync(older, past, past);
     utimesSync(newest, future, future);
+    utimesSync(ignored, later, later);
+    utimesSync(dirDecoy, later, later);
     const pathResult = runWatch(home, ["path"]);
     assert.equal(pathResult.json.file, newest);
   } finally {

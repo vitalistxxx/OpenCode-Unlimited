@@ -98,6 +98,13 @@ Run-Test "uninstall removes legacy plugin files, state and config entries withou
         Write-JsonFile (Join-Path $cfg "unlimited-shield.state.json") ([ordered]@{ loaded = $true })
         Write-JsonFile (Join-Path $cfg "unlimited-identity.json") ([ordered]@{ generation = 3 })
         Write-JsonFile (Join-Path $cfg "unlimited-watch.json") ([ordered]@{ file = "x"; offset = 5 })
+        Write-JsonFile (Join-Path $cfg "unlimited-vpn.json") ([ordered]@{ lastCode = "DE"; gate = @(1) })
+        [System.IO.File]::WriteAllText((Join-Path $cfg "unlimited-watch.pid"), "1234", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText((Join-Path $cfg "unlimited-watch.log"), "log", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText((Join-Path $cfg "unlimited-watch.log.prev"), "prev", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText((Join-Path $cfg "unlimited-watch.log.err"), "err", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText((Join-Path $cfg "unlimited-timeline.jsonl"), "{`"kind`":`"x`"}`n", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText((Join-Path $cfg "unlimited-timeline.jsonl.prev"), "{`"kind`":`"y`"}`n", (New-Object System.Text.UTF8Encoding($false)))
         Write-JsonFile (Join-Path $cfg "opencode.json") ([ordered]@{
             theme = "dark"
             plugins = @("other-plugin", "./plugins/unlimited-shield")
@@ -128,6 +135,13 @@ Run-Test "uninstall removes legacy plugin files, state and config entries withou
         Assert-PathMissing (Join-Path $cfg "unlimited-shield.state.json")
         Assert-PathMissing (Join-Path $cfg "unlimited-identity.json")
         Assert-PathMissing (Join-Path $cfg "unlimited-watch.json")
+        Assert-PathMissing (Join-Path $cfg "unlimited-vpn.json")
+        Assert-PathMissing (Join-Path $cfg "unlimited-watch.pid")
+        Assert-PathMissing (Join-Path $cfg "unlimited-watch.log")
+        Assert-PathMissing (Join-Path $cfg "unlimited-watch.log.prev")
+        Assert-PathMissing (Join-Path $cfg "unlimited-watch.log.err")
+        Assert-PathMissing (Join-Path $cfg "unlimited-timeline.jsonl")
+        Assert-PathMissing (Join-Path $cfg "unlimited-timeline.jsonl.prev")
     } finally {
         Remove-TempDirSafe $tmp
     }
@@ -177,6 +191,7 @@ Run-Test "off stops the watcher, removes autostart and clears stale service prox
             Assert-Equal $done.Count 1
             Assert-Equal $done[0].data.armanTun $true
             Assert-Equal $done[0].data.proxyWasSet $true
+            Assert-Equal $done[0].data.proxyCleared $true
         }
     } finally {
         Remove-TempDirSafe $tmp
@@ -193,10 +208,18 @@ Run-Test "service proxy env is detected even when service.json has duplicate leg
         [System.IO.File]::WriteAllText((Join-Path $cfg "service.json"), $raw, (New-Object System.Text.UTF8Encoding($false)))
         Invoke-MainLib -ConfigDir $cfg -DataDir $data -Body {
             $calls = New-Object System.Collections.ArrayList
-            function Set-ServiceEnv { param([string]$Name, [string]$Value) [void]$calls.Add([string]$Name + "=" + [string]$Value) }
+            function Set-ServiceEnv {
+                param([string]$Name, [string]$Value)
+                [void]$calls.Add([string]$Name + "=" + [string]$Value)
+                $path = Join-Path $script:ConfigDir "service.json"
+                $text = [System.IO.File]::ReadAllText($path)
+                $text = [regex]::Replace($text, '"' + [regex]::Escape($Name) + '"\s*:\s*"[^"]*"', '"' + $Name + '":"' + $Value + '"')
+                [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+            }
             Assert-True (Test-ServiceProxyEnv)
             Assert-True (Clear-ServiceProxyEnv)
             Assert-ArrayEqual @($calls) @("HTTPS_PROXY=")
+            Assert-False (Test-ServiceProxyEnv)
         }
     } finally {
         Remove-TempDirSafe $tmp
@@ -215,6 +238,88 @@ Run-Test "service proxy env is ignored when only NO_PROXY keys are present" {
             function Set-ServiceEnv { throw "proxy env must not be changed" }
             Assert-False (Test-ServiceProxyEnv)
             Assert-False (Clear-ServiceProxyEnv)
+        }
+    } finally {
+        Remove-TempDirSafe $tmp
+    }
+}
+
+Run-Test "Clear-ServiceProxyEnv reports false when the proxy key cannot be removed" {
+    $tmp = New-TempDir "core-service-env-stuck"
+    try {
+        $cfg = Join-Path $tmp "config"
+        $data = Join-Path $tmp "data"
+        New-Item -ItemType Directory -Path $cfg -Force | Out-Null
+        $raw = '{"remote":{},"env":{"HTTPS_PROXY":"http://127.0.0.1:7890"}}'
+        [System.IO.File]::WriteAllText((Join-Path $cfg "service.json"), $raw, (New-Object System.Text.UTF8Encoding($false)))
+        Invoke-MainLib -ConfigDir $cfg -DataDir $data -Body {
+            function Set-ServiceEnv { param([string]$Name, [string]$Value) }
+            Assert-True (Test-ServiceProxyEnv)
+            Assert-False (Clear-ServiceProxyEnv)
+        }
+    } finally {
+        Remove-TempDirSafe $tmp
+    }
+}
+
+Run-Test "Get-RestInt rejects missing or non-positive values and keeps positive ones" {
+    $tmp = New-TempDir "core-rest-int"
+    try {
+        $cfg = Join-Path $tmp "config"
+        $data = Join-Path $tmp "data"
+        Invoke-MainLib -ConfigDir $cfg -DataDir $data -Body {
+            $Rest = @("next", "-Tries", "2")
+            Assert-Equal (Get-RestInt @("-Tries", "--tries") 3) 2
+            $Rest = @("next", "-Tries", "0")
+            Assert-Equal (Get-RestInt @("-Tries", "--tries") 3) 3
+            $Rest = @("next", "-Tries", "-4")
+            Assert-Equal (Get-RestInt @("-Tries", "--tries") 3) 3
+            $Rest = @("next", "-Tries", "abc")
+            Assert-Equal (Get-RestInt @("-Tries", "--tries") 3) 3
+            $Rest = @("next", "-Tries")
+            Assert-Equal (Get-RestInt @("-Tries", "--tries") 3) 3
+        }
+    } finally {
+        Remove-TempDirSafe $tmp
+    }
+}
+
+Run-Test "watcher command line detection accepts both flag orders and quoted paths" {
+    $tmp = New-TempDir "core-watcher-cmdline"
+    try {
+        $cfg = Join-Path $tmp "config"
+        $data = Join-Path $tmp "data"
+        Invoke-MainLib -ConfigDir $cfg -DataDir $data -Body {
+            $entry = Join-Path $script:ScriptDir "opencode-unlimited.ps1"
+            Assert-True (Test-WatcherCommandLine ('powershell.exe -NoProfile -File "' + $entry + '" watch -follow -auto'))
+            Assert-True (Test-WatcherCommandLine ('powershell.exe -File ' + $entry + ' watch -auto -follow'))
+            Assert-False (Test-WatcherCommandLine ('powershell.exe -File "' + $entry + '" watch -auto'))
+            Assert-False (Test-WatcherCommandLine ('powershell.exe -File "' + $entry + '" watch -follow'))
+            Assert-False (Test-WatcherCommandLine ('powershell.exe -File "' + $entry + '" vpn on'))
+            Assert-False (Test-WatcherCommandLine '')
+            $spaced = 'C:\Some Folder\OpenCode-Unlimited\bin\opencode-unlimited.ps1'
+            $line = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "' + $spaced + '" watch -follow -auto'
+            Assert-True (Test-WatcherCommandLine $line $spaced)
+        }
+    } finally {
+        Remove-TempDirSafe $tmp
+    }
+}
+
+Run-Test "vpn next and unknown commands set a failing exit code" {
+    $tmp = New-TempDir "core-exit-codes"
+    try {
+        $cfg = Join-Path $tmp "config"
+        $data = Join-Path $tmp "data"
+        Invoke-MainLib -ConfigDir $cfg -DataDir $data -Body {
+            function Invoke-VpnRotate { return $null }
+            $Rest = @("next")
+            Capture-Output { Cmd-Vpn } | Out-Null
+            Assert-Equal $script:CommandExit 1
+            $script:CommandExit = 0
+            $Rest = @("bogus")
+            Capture-Output { Cmd-Vpn } | Out-Null
+            Assert-Equal $script:CommandExit 1
         }
     } finally {
         Remove-TempDirSafe $tmp
