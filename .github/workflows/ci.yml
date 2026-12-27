@@ -57,6 +57,8 @@ jobs:
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File bin/opencode-unlimited.ps1 help
+          powershell -NoProfile -ExecutionPolicy Bypass -File bin/opencode-unlimited.ps1 --version
+          & .\bin\opencode-unlimited.cmd --version
 
       - name: automated tests
         shell: pwsh

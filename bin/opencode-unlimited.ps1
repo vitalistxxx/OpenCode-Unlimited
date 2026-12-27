@@ -356,19 +356,27 @@ function Restart-Service {
     return $null
 }
 
-function Test-ServiceProxyEnv {
-    $service = Get-Json (Join-Path $script:ConfigDir "service.json")
-    if (-not $service -or -not $service.env) { return $false }
+function Get-ServiceProxyEnvNames {
+    # service.json can carry both NO_PROXY and no_proxy keys (written by older
+    # versions); ConvertFrom-Json rejects duplicate keys, so scan the raw text.
+    $raw = Read-TextFile (Join-Path $script:ConfigDir "service.json")
+    if (-not $raw) { return @() }
+    $found = @()
     foreach ($name in @("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")) {
-        $prop = $service.env.PSObject.Properties[$name]
-        if ($prop -and [string]$prop.Value) { return $true }
+        $match = [regex]::Match($raw, '"' + [regex]::Escape($name) + '"\s*:\s*"([^"]*)"')
+        if ($match.Success -and $match.Groups[1].Value) { $found += $name }
     }
-    return $false
+    return $found
+}
+
+function Test-ServiceProxyEnv {
+    return @(Get-ServiceProxyEnvNames).Count -gt 0
 }
 
 function Clear-ServiceProxyEnv {
-    if (-not (Test-ServiceProxyEnv)) { return $false }
-    foreach ($name in @("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy")) {
+    $names = @(Get-ServiceProxyEnvNames)
+    if (-not $names.Count) { return $false }
+    foreach ($name in $names) {
         Set-ServiceEnv $name ""
     }
     return $true
@@ -1480,6 +1488,11 @@ function Cmd-Help {
 if ($env:OPENCODE_UNLIMITED_LIB_ONLY -eq "1") { return }
 
 $cliCommand = ([string]$Command).ToLowerInvariant()
+if ($cliCommand -eq "help" -and $Rest -and $Rest.Count -ge 1) {
+    $firstArg = ([string]$Rest[0]).ToLowerInvariant()
+    if ($firstArg -eq "--version" -or $firstArg -eq "-version") { $cliCommand = "version" }
+    elseif ($firstArg -eq "--help" -or $firstArg -eq "-help") { $cliCommand = "help" }
+}
 $script:CommandExit = 0
 $cliStarted = Get-Date
 $cliArgs = @()

@@ -315,6 +315,41 @@ test("reset clears state; the next scan starts at end-of-file again", () => {
   }
 });
 
+test("scan does not rewrite the state file when nothing new was appended", () => {
+  const home = makeHome();
+  try {
+    const dir = logDir(home);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "opencode.log");
+    writeFileSync(file, line("2026-12-25T09:00:00.000Z", "ERROR", "free usage limit", "aa"), "utf8");
+    runWatch(home, ["scan"]);
+    const full = statSync(file).size;
+    const statePath = stateFile(home);
+    const old = new Date(Date.now() - 3600000);
+    utimesSync(statePath, old, old);
+    const before = statSync(statePath).mtimeMs;
+
+    const unchanged = runWatch(home, ["scan"]);
+    assert.equal(unchanged.json.offset, full);
+    assert.equal(unchanged.json.events.length, 0);
+    assert.equal(statSync(statePath).mtimeMs, before);
+
+    appendFileSync(file, "timestamp=2026-12-25T09:00:01.000Z level=ERROR message=\"free usage li", "utf8");
+    const partial = runWatch(home, ["scan"]);
+    assert.equal(partial.json.offset, full);
+    assert.equal(partial.json.events.length, 0);
+    assert.equal(statSync(statePath).mtimeMs, before);
+
+    appendFileSync(file, "mit\" run=bb\n", "utf8");
+    const completed = runWatch(home, ["scan"]);
+    assert.equal(completed.json.events.length, 1);
+    assert.equal(completed.json.events[0].run, "bb");
+    assert.ok(statSync(statePath).mtimeMs > before);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("unknown CLI action exits with status 2 and a JSON error", () => {
   const home = makeHome();
   try {

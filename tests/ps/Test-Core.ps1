@@ -183,4 +183,64 @@ Run-Test "off stops the watcher, removes autostart and clears stale service prox
     }
 }
 
+Run-Test "service proxy env is detected even when service.json has duplicate legacy no_proxy keys" {
+    $tmp = New-TempDir "core-service-env"
+    try {
+        $cfg = Join-Path $tmp "config"
+        $data = Join-Path $tmp "data"
+        New-Item -ItemType Directory -Path $cfg -Force | Out-Null
+        $raw = '{"remote":{},"env":{"NO_PROXY":"localhost,127.0.0.1,::1","no_proxy":"localhost,127.0.0.1,::1","HTTPS_PROXY":"http://127.0.0.1:7890","https_proxy":""}}'
+        [System.IO.File]::WriteAllText((Join-Path $cfg "service.json"), $raw, (New-Object System.Text.UTF8Encoding($false)))
+        Invoke-MainLib -ConfigDir $cfg -DataDir $data -Body {
+            $calls = New-Object System.Collections.ArrayList
+            function Set-ServiceEnv { param([string]$Name, [string]$Value) [void]$calls.Add([string]$Name + "=" + [string]$Value) }
+            Assert-True (Test-ServiceProxyEnv)
+            Assert-True (Clear-ServiceProxyEnv)
+            Assert-ArrayEqual @($calls) @("HTTPS_PROXY=")
+        }
+    } finally {
+        Remove-TempDirSafe $tmp
+    }
+}
+
+Run-Test "service proxy env is ignored when only NO_PROXY keys are present" {
+    $tmp = New-TempDir "core-service-env-clean"
+    try {
+        $cfg = Join-Path $tmp "config"
+        $data = Join-Path $tmp "data"
+        New-Item -ItemType Directory -Path $cfg -Force | Out-Null
+        $raw = '{"remote":{},"env":{"NO_PROXY":"localhost,127.0.0.1,::1","no_proxy":"localhost,127.0.0.1,::1"}}'
+        [System.IO.File]::WriteAllText((Join-Path $cfg "service.json"), $raw, (New-Object System.Text.UTF8Encoding($false)))
+        Invoke-MainLib -ConfigDir $cfg -DataDir $data -Body {
+            function Set-ServiceEnv { throw "proxy env must not be changed" }
+            Assert-False (Test-ServiceProxyEnv)
+            Assert-False (Clear-ServiceProxyEnv)
+        }
+    } finally {
+        Remove-TempDirSafe $tmp
+    }
+}
+
+Run-Test "cli --version prints the tool version through powershell -File" {
+    $tmp = New-TempDir "core-cli-version"
+    try {
+        $names = @("OPENCODE_UNLIMITED_CONFIG_DIR", "OPENCODE_UNLIMITED_DATA_DIR", "OPENCODE_UNLIMITED_TIMELINE", "OPENCODE_UNLIMITED_OPENCODE")
+        $saved = @{}
+        foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, "Process") }
+        try {
+            $env:OPENCODE_UNLIMITED_CONFIG_DIR = Join-Path $tmp "config"
+            $env:OPENCODE_UNLIMITED_DATA_DIR = Join-Path $tmp "data"
+            $env:OPENCODE_UNLIMITED_TIMELINE = "0"
+            $env:OPENCODE_UNLIMITED_OPENCODE = Join-Path $tmp "missing-opencode.exe"
+            $out = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:MainScript --version 2>&1 | Out-String)
+            Assert-Contains $out "opencode-unlimited 2.0.0"
+            Assert-Contains $out "opencode   : not detected"
+        } finally {
+            foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $saved[$name], "Process") }
+        }
+    } finally {
+        Remove-TempDirSafe $tmp
+    }
+}
+
 Complete-TestRun
