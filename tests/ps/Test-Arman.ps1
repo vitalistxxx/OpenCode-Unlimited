@@ -447,7 +447,7 @@ try {
         }
     }
 
-    Run-Test "Show-VpnStatus reports state, exit, ping order, next pick, last move and plugin" {
+    Run-Test "Show-VpnStatus reports state, exit, ping order, next pick, last move, watcher and autostart" {
         $tmp = New-TempDir "arman-show-status"
         try {
             Reset-MockArman $mock
@@ -456,8 +456,6 @@ try {
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
                 function Get-WatcherPid { return 0 }
                 function Get-AutoStartState { return "absent" }
-                Assert-True (Install-Plugin)
-                Write-JsonFile $script:PluginMarker ([ordered]@{ plugin = "unlimited-shield"; loaded = $true; version = "2.0.2"; appVersion = "9.9.9" })
                 $seed = Get-VpnState
                 $seed.lastCode = "NL"
                 $seed.lastName = "Netherlands"
@@ -473,12 +471,8 @@ try {
                 Assert-Contains $out "last move: NL Netherlands at 2026-12-25T09:00:00Z, exit 203.0.113.40"
                 Assert-Contains $out "watcher  : stopped"
                 Assert-Contains $out "autostart: absent"
-                Assert-Contains $out "plugin   : loaded 2.0.2 in opencode 9.9.9"
                 Assert-Contains $out "start auto: opencode-unlimited vpn on"
-
-                Remove-Item $script:PluginMarker -Force
-                $out2 = Capture-Output { Show-VpnStatus }
-                Assert-Contains $out2 "plugin   : enabled (waiting for a server load)"
+                Assert-NotContains $out "plugin"
             }
         } finally {
             Remove-TempDirSafe $tmp
@@ -496,7 +490,6 @@ try {
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
                 $calls = New-Object System.Collections.ArrayList
-                function Remove-StuckErrors { param([string]$Directory) [void]$calls.Add("clear"); return "cleared 2" }
                 function Restart-Service { param([int]$WaitSec = 25) [void]$calls.Add("restart"); return [pscustomobject]@{ PreviousPid = 100; Pid = 200; Version = "9.9.9"; Url = "http://127.0.0.1:4096"; Changed = $true } }
                 Write-Timeline "vpn.rotate.ok" ([ordered]@{ sentinel = "previous" })
                 $result = Invoke-VpnRotate -MaxTries 3 -TimeoutSec 8
@@ -510,12 +503,11 @@ try {
                 Assert-Equal $result.TraceIp "198.51.100.7"
                 Assert-Equal $result.TraceCountry "DE"
                 Assert-Equal $result.PostRefreshIp "198.51.100.7"
-                Assert-Equal $result.DbClear "cleared 2"
                 Assert-True $result.ServiceRefreshed
                 Assert-Equal $result.ServiceBeforePid 100
                 Assert-Equal $result.ServicePid 200
                 Assert-Equal $result.Attempts 1
-                Assert-ArrayEqual @($calls) @("clear", "restart")
+                Assert-ArrayEqual @($calls) @("restart")
 
                 $state = Get-VpnState
                 Assert-Equal $state.lastCode "DE"
@@ -545,33 +537,8 @@ try {
         }
     }
 
-    Run-Test "Invoke-VpnRotate skips DB clear and service refresh with -NoClear -NoRefresh" {
+    Run-Test "Invoke-VpnRotate skips service refresh with -NoRefresh" {
         $tmp = New-TempDir "arman-rotate-norefresh"
-        try {
-            Reset-MockArman $mock
-            Set-MockArman $mock @{ switchDelayMs = 60; traceIp = "198.51.100.9"; traceCountry = "NL" } | Out-Null
-            $cfg = Join-Path $tmp "config"
-            $data = Join-Path $tmp "data"
-            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                $calls = New-Object System.Collections.ArrayList
-                function Remove-StuckErrors { param([string]$Directory) [void]$calls.Add("clear"); return "cleared" }
-                function Restart-Service { param([int]$WaitSec = 25) [void]$calls.Add("restart"); return $null }
-                $result = Invoke-VpnRotate -NoClear -NoRefresh -MaxTries 1 -TimeoutSec 8
-                Assert-NotNull $result
-                Assert-Equal $result.Code "DE"
-                Assert-Equal $result.DbClear ""
-                Assert-False $result.ServiceRefreshed
-                Assert-Equal $result.ServicePid 0
-                Assert-Equal $result.PostRefreshIp ""
-                Assert-Equal @($calls).Count 0
-            }
-        } finally {
-            Remove-TempDirSafe $tmp
-        }
-    }
-
-    Run-Test "Invoke-VpnRotate skips clear but refreshes service" {
-        $tmp = New-TempDir "arman-rotate-noclear"
         try {
             Reset-MockArman $mock
             Set-MockArman $mock @{ switchDelayMs = 60; traceIp = "198.51.100.9"; traceCountry = "DE" } | Out-Null
@@ -579,13 +546,15 @@ try {
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
                 $calls = New-Object System.Collections.ArrayList
-                function Remove-StuckErrors { param([string]$Directory) [void]$calls.Add("clear"); return "cleared" }
-                function Restart-Service { param([int]$WaitSec = 25) [void]$calls.Add("restart"); return [pscustomobject]@{ PreviousPid = 10; Pid = 11; Version = "9.9.9"; Url = ""; Changed = $true } }
-                $result = Invoke-VpnRotate -NoClear -MaxTries 1 -TimeoutSec 8
+                function Restart-Service { param([int]$WaitSec = 25) [void]$calls.Add("restart"); return $null }
+                $result = Invoke-VpnRotate -NoRefresh -MaxTries 1 -TimeoutSec 8
                 Assert-NotNull $result
-                Assert-Equal $result.DbClear ""
-                Assert-True $result.ServiceRefreshed
-                Assert-ArrayEqual @($calls) @("restart")
+                Assert-Equal $result.Code "DE"
+                Assert-False $result.ServiceRefreshed
+                Assert-Equal $result.ServiceBeforePid 0
+                Assert-Equal $result.ServicePid 0
+                Assert-Equal $result.PostRefreshIp ""
+                Assert-Equal @($calls).Count 0
             }
         } finally {
             Remove-TempDirSafe $tmp
@@ -600,9 +569,8 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                function Remove-StuckErrors { param([string]$Directory) return "" }
                 function Restart-Service { param([int]$WaitSec = 25) return $null }
-                $result = Invoke-VpnRotate -NoClear -NoRefresh -MaxTries 3 -TimeoutSec 8
+                $result = Invoke-VpnRotate -NoRefresh -MaxTries 3 -TimeoutSec 8
                 Assert-NotNull $result
                 Assert-Equal $result.Code "NL"
                 Assert-Equal $result.Attempts 2
@@ -629,7 +597,7 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                $result = Invoke-VpnRotate -NoClear -NoRefresh -MaxTries 2 -TimeoutSec 4
+                $result = Invoke-VpnRotate -NoRefresh -MaxTries 2 -TimeoutSec 4
                 Assert-Null $result
                 $events = @(Find-TimelineEvents $script:TimelineFile "vpn.rotate.failed")
                 Assert-Equal $events.Count 1
@@ -639,7 +607,7 @@ try {
             Reset-MockArman $mock
             Set-MockArman $mock @{ statusPatch = @{ tun = @{ state = "off" }; system_proxy = "" } } | Out-Null
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                $result = Invoke-VpnRotate -NoClear -NoRefresh -MaxTries 2 -TimeoutSec 4
+                $result = Invoke-VpnRotate -NoRefresh -MaxTries 2 -TimeoutSec 4
                 Assert-Null $result
                 $events = @(Find-TimelineEvents $script:TimelineFile "vpn.rotate.failed")
                 Assert-Equal $events[-1].data.reason "tun_not_active"
@@ -660,7 +628,7 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                $result = Invoke-VpnRotate -NoClear -NoRefresh -MaxTries 2 -TimeoutSec 4
+                $result = Invoke-VpnRotate -NoRefresh -MaxTries 2 -TimeoutSec 4
                 Assert-Null $result
                 $events = @(Find-TimelineEvents $script:TimelineFile "vpn.rotate.failed")
                 Assert-Equal $events.Count 1
@@ -680,13 +648,12 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                function Remove-StuckErrors { param([string]$Directory) return "" }
                 function Restart-Service {
                     param([int]$WaitSec = 25)
                     Set-MockArman $mock @{ statusPatch = @{ tun = @{ state = "off" }; system_proxy = "" } } | Out-Null
                     return [pscustomobject]@{ PreviousPid = 10; Pid = 11; Version = "9.9.9"; Url = ""; Changed = $true }
                 }
-                $result = Invoke-VpnRotate -NoClear -MaxTries 1 -TimeoutSec 8
+                $result = Invoke-VpnRotate -MaxTries 1 -TimeoutSec 8
                 Assert-NotNull $result
                 Assert-Equal $result.Code "DE"
                 Assert-Equal $result.TraceIp ""
@@ -716,13 +683,12 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                function Remove-StuckErrors { param([string]$Directory) return "" }
                 function Restart-Service {
                     param([int]$WaitSec = 25)
                     Set-MockArman $mock @{ traceIp = "198.51.100.99"; traceCountry = "DE" } | Out-Null
                     return [pscustomobject]@{ PreviousPid = 10; Pid = 11; Version = "9.9.9"; Url = ""; Changed = $true }
                 }
-                $result = Invoke-VpnRotate -NoClear -MaxTries 1 -TimeoutSec 8
+                $result = Invoke-VpnRotate -MaxTries 1 -TimeoutSec 8
                 Assert-NotNull $result
                 Assert-Equal $result.TraceIp "198.51.100.40"
                 Assert-Equal $result.PostRefreshIp "198.51.100.99"
@@ -747,9 +713,8 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-ArmanEnv) -Body {
-                function Remove-StuckErrors { param([string]$Directory) return "" }
                 function Restart-Service { param([int]$WaitSec = 25) return $null }
-                $result = Invoke-VpnRotate -NoClear -NoRefresh -MaxTries 2 -TimeoutSec 1
+                $result = Invoke-VpnRotate -NoRefresh -MaxTries 2 -TimeoutSec 1
                 Assert-NotNull $result
                 Assert-Equal $result.Code "NL"
                 $timeouts = @(Find-TimelineEvents $script:TimelineFile "vpn.switch.timeout")

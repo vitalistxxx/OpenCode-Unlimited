@@ -11,11 +11,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: node syntax
         shell: pwsh
         run: |
           Get-ChildItem -Recurse -File -Include *.js, *.mjs | ForEach-Object { node --check $_.FullName }
-          node --check bin/opencode-unlimited
 
       - name: powershell syntax
         shell: pwsh
@@ -39,7 +43,7 @@ jobs:
         shell: pwsh
         run: |
           $bad = 0
-          Get-ChildItem -Recurse -File -Include *.ps1, *.js, *.mjs, *.cmd, *.sh | ForEach-Object {
+          Get-ChildItem -Recurse -File -Include *.ps1, *.js, *.mjs, *.cmd | ForEach-Object {
             $text = [System.IO.File]::ReadAllText($_.FullName)
             $count = ($text.ToCharArray() | Where-Object { [int]$_ -gt 127 }).Count
             if ($count -gt 0) {
@@ -53,40 +57,9 @@ jobs:
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File bin/opencode-unlimited.ps1 help
-          node bin/opencode-unlimited help
 
       - name: automated tests
         shell: pwsh
         run: |
-          node --test tests/js/plugin.test.mjs tests/js/log-watch.test.mjs tests/js/egress.test.mjs
+          node --test tests/js/log-watch.test.mjs
           powershell -NoProfile -ExecutionPolicy Bypass -File tests/ps/Run-Tests.ps1
-
-  check-posix:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: node syntax
-        run: |
-          for f in plugins/*.js lib/*.js bin/opencode-unlimited; do
-            node --check "$f"
-          done
-
-      - name: bash syntax
-        run: |
-          bash -n install.sh
-          bash -n scripts/release.sh
-
-      - name: cli responds
-        run: |
-          chmod +x bin/opencode-unlimited install.sh
-          ./bin/opencode-unlimited help
-
-      - name: node tests
-        run: node --test tests/js/plugin.test.mjs tests/js/log-watch.test.mjs tests/js/egress.test.mjs
-

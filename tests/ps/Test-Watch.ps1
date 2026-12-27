@@ -37,15 +37,6 @@ function Add-LogLine([string]$File, [string]$Message, [string]$Run = "aaaa1111",
     [System.IO.File]::AppendAllText($File, $line, (New-Object System.Text.UTF8Encoding($false)))
 }
 
-function Set-ArmanConfig([string]$ConfigDir, [string]$Provider = "arman", [string]$ExtraJson = "") {
-    $state = [ordered]@{
-        egressProvider = $Provider
-        ipMode = "manual"
-        model = "deepseek-v4.1-flash-free"
-    }
-    Write-JsonFile (Join-Path $ConfigDir "unlimited.json") $state
-}
-
 try {
     Write-TestSuite "watch: Cmd-Watch without Arman rotation"
 
@@ -174,20 +165,18 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             $userHome = Join-Path $tmp "home"
-            Set-ArmanConfig $cfg "arman"
             $logFile = New-LogFile $userHome
             Add-LogLine $logFile "free usage limit reached" "abc12345"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
                 $calls = New-Object System.Collections.ArrayList
-                function Remove-StuckErrors { param([string]$Directory) [void]$calls.Add("clear"); return "cleared 1" }
                 function Restart-Service { param([int]$WaitSec = 25) [void]$calls.Add("restart"); return [pscustomobject]@{ PreviousPid = 100; Pid = 200; Version = "9.9.9"; Url = "http://127.0.0.1:4096"; Changed = $true } }
                 $Rest = @("-All", "-Auto")
                 $out = Capture-Output { Cmd-Watch }
                 Assert-Contains $out "Arman TUN is active (BG), rotating it"
                 Assert-Contains $out "Arman moved: BG -> DE Germany  exit 203.0.113.20"
-                Assert-Contains $out "OpenCode service restarted on the new exit; the shield plugin stays loaded"
+                Assert-Contains $out "OpenCode service restarted on the new exit"
                 Assert-Contains $out "waiting for a fresh line from the new server run"
-                Assert-ArrayEqual @($calls) @("clear", "restart")
+                Assert-ArrayEqual @($calls) @("restart")
             }
             $kinds = Get-TimelineKinds (Join-Path $cfg "unlimited-timeline.jsonl")
             foreach ($kind in @("watch.start", "limit.detected", "rotation.dispatch", "vpn.rotate.begin", "vpn.switch.request", "vpn.rotate.ok", "stale_run.set", "watch.done")) {
@@ -231,11 +220,9 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             $userHome = Join-Path $tmp "home"
-            Set-ArmanConfig $cfg "arman"
             $logFile = New-LogFile $userHome
             Add-LogLine $logFile "free usage limit reached" "abc12345"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
-                function Remove-StuckErrors { param([string]$Directory) return "" }
                 function Restart-Service { param([int]$WaitSec = 25) return [pscustomobject]@{ PreviousPid = 100; Pid = 200; Version = "9.9.9"; Url = ""; Changed = $true } }
                 $Rest = @("-All", "-Auto")
                 $out = Capture-Output { Cmd-Watch }
@@ -267,7 +254,6 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             $userHome = Join-Path $tmp "home"
-            Set-ArmanConfig $cfg "arman"
             $logFile = New-LogFile $userHome
             Add-LogLine $logFile "free usage limit reached" "abc12345"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
@@ -275,7 +261,7 @@ try {
                 $Rest = @("-All", "-Auto")
                 $out = Capture-Output { Cmd-Watch }
                 Assert-NotContains $out "Arman moved"
-                Assert-Contains $out "Arman TUN is still down; keeping Arman mode and leaving the proxy pool alone"
+                Assert-Contains $out "Arman TUN is still down; keeping Arman mode and waiting for the next limit line"
             }
             $state = Get-MockArmanState $mock
             Assert-Equal @($state.requests | Where-Object { $_.path -eq "/api/location" }).Count 0
@@ -298,7 +284,6 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             $userHome = Join-Path $tmp "home"
-            Set-ArmanConfig $cfg "arman"
             $logFile = New-LogFile $userHome
             Add-LogLine $logFile "free usage limit reached" "abc12345"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
@@ -330,7 +315,6 @@ try {
             $cfg = Join-Path $tmp "config"
             $data = Join-Path $tmp "data"
             $userHome = Join-Path $tmp "home"
-            Set-ArmanConfig $cfg "arman"
             $logFile = New-LogFile $userHome
             Add-LogLine $logFile "free usage limit reached" "abc12345"
             Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
@@ -352,39 +336,6 @@ try {
         }
     }
 
-    Run-Test "watch -auto uses the proxy hunt path when the provider is not arman" {
-        $tmp = New-TempDir "watch-proxy"
-        try {
-            Reset-MockArman $mock
-            Set-MockArman $mock @{ statusPatch = @{ tun = @{ state = "off" }; system_proxy = "none" } } | Out-Null
-            $cfg = Join-Path $tmp "config"
-            $data = Join-Path $tmp "data"
-            $userHome = Join-Path $tmp "home"
-            Set-ArmanConfig $cfg "proxy"
-            $logFile = New-LogFile $userHome
-            Add-LogLine $logFile "free usage limit reached" "abc12345"
-            Invoke-MainLib -ConfigDir $cfg -DataDir $data -Env (New-WatchEnv $userHome) -Body {
-                $calls = New-Object System.Collections.ArrayList
-                function Invoke-Hunt { param($cfg, [int]$Tries, [int]$Minutes, [string]$Country, [string]$Prefix) [void]$calls.Add("hunt"); return [pscustomobject]@{ Ip = "198.51.100.77"; Country = "US" } }
-                function Remove-StuckErrors { param([string]$Directory) [void]$calls.Add("clear"); return "" }
-                $Rest = @("-All", "-Auto")
-                $out = Capture-Output { Cmd-Watch }
-                Assert-Contains $out "route live: 198.51.100.77 US"
-                Assert-ArrayEqual @($calls) @("hunt", "clear")
-            }
-            $dispatch = @(Find-TimelineEvents (Join-Path $cfg "unlimited-timeline.jsonl") "rotation.dispatch")
-            Assert-Equal $dispatch[0].data.provider "proxy"
-            $ok = @(Find-TimelineEvents (Join-Path $cfg "unlimited-timeline.jsonl") "rotation.hunt_ok")
-            Assert-Equal $ok.Count 1
-            Assert-Equal $ok[0].data.ip "198.51.100.77"
-            Assert-Equal @(Find-TimelineEvents (Join-Path $cfg "unlimited-timeline.jsonl") "stale_run.set").Count 0
-            $done = @(Find-TimelineEvents (Join-Path $cfg "unlimited-timeline.jsonl") "watch.done")
-            Assert-Equal $done[0].data.handled $true
-        } finally {
-            Remove-TempDirSafe $tmp
-        }
-    }
-
     Write-TestSuite "watch: live watcher process with fake opencode CLI"
 
     Run-Test "watch -follow -auto rotates on old run, ignores a repeated old-run line and rotates on a fresh run" {
@@ -400,7 +351,6 @@ try {
             $appdata = Join-Path $tmp "appdata"
             $fakeState = Join-Path $tmp "fake-opencode"
             New-Item -ItemType Directory -Path $cfg, $data, $userHome, $local, $appdata, $fakeState -Force | Out-Null
-            Write-JsonFile (Join-Path $cfg "unlimited.json") ([ordered]@{ egressProvider = "arman"; autoMode = $true; ipMode = "manual" })
             Write-JsonFile (Join-Path $fakeState "pid.txt") 1000
             $logFile = New-LogFile $userHome
             $timeline = Join-Path $cfg "unlimited-timeline.jsonl"

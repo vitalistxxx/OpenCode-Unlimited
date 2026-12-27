@@ -1,8 +1,8 @@
-identity.json
 unlimited.json
-unlimited-bridge.pid
-unlimited-bridge.log
+unlimited-watch.json
+unlimited-watch.pid
+unlimited-watch.log
+unlimited-watch.log.prev
+unlimited-watch.log.err
 node_modules/
-dist/
-scoop/
 *.dmg
