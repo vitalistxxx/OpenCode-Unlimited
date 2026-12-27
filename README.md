@@ -101,7 +101,19 @@ You get this in the chat:
 You've used today's free messages. They reset at 2:00 AM - 10/27/2026
 ```
 
-Step by step:
+### The reliable fix: restart the device
+
+Closing OpenCode, running `reset`, re-iding sessions, even switching servers inside the Arman client — none of those lift an active limit on their own. The refusal is enforced on the gateway against the address block you leave from, and that block stays spent until 00:00 UTC. `reset` only rotates local state (device id, session ids, proxy pick), so if your egress block never moved, nothing changes. Restarting only the OpenCode app or its background service does not change it either.
+
+Restarting the device is the one step that reliably clears the limit:
+
+1. **Restart the computer.** Closing OpenCode first is fine, but the restart itself is what matters.
+2. **Let it boot.** With the Startup launcher installed (`opencode-unlimited vpn on`), `OpenCodeUnlimitedWatch.vbs` runs `opencode-unlimited vpn on` at login: Arman VPN reconnects from scratch, the CLI picks a fresh exit, and the OpenCode service is restarted on the new route.
+3. **Open OpenCode.** You are leaving from a different address block, so the refusal is gone.
+
+Why it works when everything else did not: a fresh boot tears down every warm OpenCode process and connection and rebuilds the VPN tunnel. In our own test, the machine had been pinned to one spent IPv6 `/64` on the Arman ES location; `reset` and switching servers kept measuring that same block and kept failing, while after a reboot Arman came up on another location with a new exit and a new `/64`, and the limit was gone. Treat the restart as the correct fix once you are blocked; `reset` is a cleanup that only helps when a genuinely different block is already in front of it.
+
+Step by step (no reboot):
 
 1. **Close OpenCode.** The desktop app, the TUI, and `opencode serve` if it is running. Anything still open keeps the old connection warm.
 2. **Change your IP.** Pick one:
@@ -317,6 +329,8 @@ So the two honest levers are:
 2. Switch the session to a provider that does not bill through this gateway: `opencode-unlimited model`.
 
 The window is a wall clock, not a rolling one. `Retry-After` always lands on the next midnight UTC.
+
+When you are on Arman VPN and already stuck, restarting the device is the simplest way to make the gateway see a new block: the Startup launcher brings Arman and the OpenCode service up fresh on a new exit (see "The reliable fix: restart the device" above).
 
 ---
 
